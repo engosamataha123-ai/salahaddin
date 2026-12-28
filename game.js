@@ -195,8 +195,8 @@ var ENEMY_DEF = {
   cross:  { name: 'نشّابون',       hp: 62,  dmg: 8,  range: 4.6,  speed: 1.15, cd: 1.7, proj: 1 },
   knight: { name: 'فرسان الصليب',  hp: 280, dmg: 20, range: 1.2,  speed: 1.95, cd: 1.1 },
   ram:    { name: 'كبش الحصار',    hp: 430, dmg: 34, range: 1.45, speed: 0.85, cd: 2.4, siege: 1 },
-  catapult: { name: 'منجنيق',     hp: 560, dmg: 58,  range: 6.8,  speed: 0.55, cd: 5.4, siege: 1, stone: 1 },
-  treb:   { name: 'تريبيشيه',      hp: 780, dmg: 105, range: 8.6,  speed: 0.42, cd: 8.2, siege: 1, stone: 1 }
+  catapult: { name: 'منجنيق',     hp: 560, dmg: 58,  range: 6.8,  speed: 0.95, cd: 5.4, siege: 1, stone: 1 },
+  treb:   { name: 'تريبيشيه',      hp: 780, dmg: 105, range: 8.6,  speed: 0.78, cd: 8.2, siege: 1, stone: 1 }
 };
 
 /* ------------------------------ رسم المباني ---------------------------- */
@@ -1787,6 +1787,10 @@ var perfNow = 0;
 
 function render(dt) {
   perfNow = now();
+  if (G && (G.buildings.length !== lastBCount || G.nextId !== lastBId)) {
+    lastBCount = G.buildings.length; lastBId = G.nextId; pathDirty = true;
+  }
+  if (pathDirty && G && G.keep) { pathDirty = false; bakePaths(); }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#1b2711';
   ctx.fillRect(0, 0, cv.width, cv.height);
@@ -1797,6 +1801,8 @@ function render(dt) {
   view.x1 = camX + VW / zoom; view.y1 = camY + VH / zoom;
 
   ctx.drawImage(terrainCv, 0, 0);
+  if (pathCv) ctx.drawImage(pathCv, 0, 0);
+  drawWaterAnim();
   fxDrawGround();
 
   rN = 0;
@@ -2932,6 +2938,882 @@ window.SG = {
   }
 };
 /* ==========================================================================
+   الأرض: نسيج طبيعي بدل المربعات المسطحة
+   ========================================================================== */
+
+var TPAL = {
+  grass: ['#4a7a33', '#548539', '#5d8f40', '#456f2e', '#61954a'],
+  sand: ['#c9ac72', '#d2b67f', '#bfa068', '#d8bf8c'],
+  rock: ['#7d7468', '#8a8175', '#6d655a', '#948b7e'],
+  water: ['#2f6478', '#28566a', '#204a5c', '#377082'],
+  dirt: ['#9a7c4e', '#8d7045', '#a58756']
+};
+
+var waterDepth = new Float32Array(MAP * MAP);
+var shoreSegs = [];          // قطع الرغوة المتحركة
+var pathMask = new Uint8Array(MAP * MAP);
+var pathCv = null, pctx = null;
+var lastBCount = -1, lastBId = -1, pathDirty = true;
+
+function tnoise(x, y, s) {
+  var v = Math.sin(x * 12.9898 + y * 78.233 + s) * 43758.5453;
+  return v - Math.floor(v);
+}
+
+/* مسافة الماء عن البر (للعمق) */
+function computeWaterDepth() {
+  waterDepth.fill(0);
+  var q = [], head = 0;
+  for (var y = 0; y < MAP; y++) {
+    for (var x = 0; x < MAP; x++) {
+      if (terrain[idx(x, y)] === T_WATER) {
+        // جار بر؟
+        var edge = false;
+        for (var k = 0; k < 4; k++) {
+          var nx = x + N4[k][0], ny = y + N4[k][1];
+          if (!inMap(nx, ny) || terrain[idx(nx, ny)] !== T_WATER) { edge = true; break; }
+        }
+        if (edge) { waterDepth[idx(x, y)] = 1; q.push(x, y); }
+      }
+    }
+  }
+  while (head < q.length) {
+    var cx = q[head++], cy = q[head++];
+    var d = waterDepth[idx(cx, cy)];
+    for (var k2 = 0; k2 < 4; k2++) {
+      var ax = cx + N4[k2][0], ay = cy + N4[k2][1];
+      if (!inMap(ax, ay) || terrain[idx(ax, ay)] !== T_WATER) continue;
+      if (waterDepth[idx(ax, ay)] === 0) { waterDepth[idx(ax, ay)] = d + 1; q.push(ax, ay); }
+    }
+  }
+}
+
+/* بلاطة أيزومترك */
+function diamond(g, cx, cy, inset) {
+  var HW = TW / 2 - (inset || 0), HH = TH / 2 - (inset || 0) * 0.5;
+  g.beginPath();
+  g.moveTo(cx, cy + (inset || 0) * 0.5);
+  g.lineTo(cx + HW, cy + TH / 2);
+  g.lineTo(cx, cy + TH - (inset || 0) * 0.5);
+  g.lineTo(cx - HW, cy + TH / 2);
+  g.closePath();
+}
+
+function mixHex(a, b, t) {
+  var ca = parseInt(a.slice(1), 16), cb = parseInt(b.slice(1), 16);
+  var r = Math.round(((ca >> 16) & 255) + ((((cb >> 16) & 255) - ((ca >> 16) & 255)) * t));
+  var g2 = Math.round(((ca >> 8) & 255) + ((((cb >> 8) & 255) - ((ca >> 8) & 255)) * t));
+  var bl = Math.round((ca & 255) + (((cb & 255) - (ca & 255)) * t));
+  return 'rgb(' + r + ',' + g2 + ',' + bl + ')';
+}
+
+var fieldA = null, fieldB = null;
+function terrainColor(t, x, y) {
+  if (!fieldA) { fieldA = valueNoise(mapSeed + 11, 9); fieldB = valueNoise(mapSeed + 23, 19); }
+  var u = x / (MAP - 1), v = y / (MAP - 1);
+  var f = sampleNoise(fieldA, 9, u, v) * 0.72 + sampleNoise(fieldB, 19, u, v) * 0.28;
+  f = clamp((f - 0.2) / 0.6, 0, 1);
+  if (t === T_SAND) return mixHex('#b99a63', '#dcc48f', f);
+  if (t === T_ROCK) return mixHex('#645b50', '#948b7e', f);
+  return mixHex('#3d6a2a', '#68a04b', f);
+}
+
+/* خبز الأرض */
+bakeTerrain = function () {
+  if (!terrainCv) {
+    terrainCv = document.createElement('canvas');
+    terrainCv.width = WORLD_W;
+    terrainCv.height = WORLD_H;
+    tctx = terrainCv.getContext('2d');
+  }
+  if (!pathCv) {
+    pathCv = document.createElement('canvas');
+    pathCv.width = WORLD_W;
+    pathCv.height = WORLD_H;
+    pctx = pathCv.getContext('2d');
+  }
+  tctx.setTransform(1, 0, 0, 1, 0, 0);
+  tctx.clearRect(0, 0, WORLD_W, WORLD_H);
+  pctx.setTransform(1, 0, 0, 1, 0, 0);
+  pctx.clearRect(0, 0, WORLD_W, WORLD_H);
+
+  computeWaterDepth();
+  shoreSegs.length = 0;
+  var rnd = mulberry32(mapSeed + 31);
+  var x, y, t, cx, cy;
+
+  /* 1) القاعدة: كل بلاطة بلون من تعرج ناعم */
+  for (y = 0; y < MAP; y++) {
+    for (x = 0; x < MAP; x++) {
+      t = terrain[idx(x, y)];
+      cx = isoX(x, y); cy = isoY(x, y);
+      if (t === T_WATER) {
+        var dep = clamp(waterDepth[idx(x, y)] / 5, 0, 1);
+        tctx.fillStyle = mixHex('#4b9aab', '#173f52', dep);
+      } else {
+        tctx.fillStyle = terrainColor(t, x, y);
+      }
+      diamond(tctx, cx, cy, -1.2);
+      tctx.fill();
+    }
+  }
+
+  /* 1ب) بقع كبيرة ناعمة */
+  for (var pb = 0; pb < 46; pb++) {
+    var bxp = isoX(rnd() * MAP, rnd() * MAP), byp = isoY(rnd() * MAP, rnd() * MAP);
+    var rad = 60 + rnd() * 130;
+    var dark = rnd() > 0.5;
+    var grd = tctx.createRadialGradient(bxp, byp, 0, bxp, byp, rad);
+    grd.addColorStop(0, dark ? 'rgba(28,52,20,.13)' : 'rgba(150,196,110,.10)');
+    grd.addColorStop(1, 'rgba(0,0,0,0)');
+    tctx.fillStyle = grd;
+    tctx.beginPath(); tctx.ellipse(bxp, byp, rad, rad * 0.5, 0, 0, 6.283); tctx.fill();
+  }
+
+  /* 2) حواف متداخلة: بقع صغيرة بلون الجار على الحدود */
+  var HW = TW / 2, HH = TH / 2;
+  for (y = 0; y < MAP; y++) {
+    for (x = 0; x < MAP; x++) {
+      t = terrain[idx(x, y)];
+      cx = isoX(x, y); cy = isoY(x, y);
+      for (var k = 0; k < 4; k++) {
+        var nx = x + N4[k][0], ny = y + N4[k][1];
+        if (!inMap(nx, ny)) continue;
+        var nt = terrain[idx(nx, ny)];
+        if (nt === t) continue;
+        // اتجاه الحافة في الشاشة
+        var ex, ey;
+        if (k === 0) { ex = HW / 2; ey = HH / 2; }
+        else if (k === 1) { ex = -HW / 2; ey = -HH / 2; }
+        else if (k === 2) { ex = -HW / 2; ey = HH / 2; }
+        else { ex = HW / 2; ey = -HH / 2; }
+        var mx = cx + ex, my = cy + HH + ey;
+        var col = nt === T_WATER ? '#2f6478' : nt === T_SAND ? '#c9ac72' : nt === T_ROCK ? '#7d7468' : '#4f8236';
+        for (var b = 0; b < 5; b++) {
+          var f = (b / 4 - 0.5) * 2;
+          var px = mx + (k % 2 === 0 ? -ex * f * 0.9 : ex * f * 0.9);
+          var py = my + (k < 2 ? -ey * f * 0.9 : ey * f * 0.9);
+          var rr2 = 3 + rnd() * 5;
+          tctx.globalAlpha = 0.55;
+          tctx.fillStyle = col;
+          tctx.beginPath();
+          tctx.ellipse(px, py + (rnd() - 0.5) * 3, rr2, rr2 * 0.6, 0, 0, 6.283);
+          tctx.fill();
+        }
+        tctx.globalAlpha = 1;
+        // الرغوة على حدود الماء
+        if (nt === T_WATER || t === T_WATER) {
+          shoreSegs.push({ x: mx, y: my, k: k, s: rnd() * 6.28 });
+        }
+      }
+    }
+  }
+
+  /* 3) تفاصيل: عشب، زهور، حصى، بقع داكنة */
+  for (y = 0; y < MAP; y++) {
+    for (x = 0; x < MAP; x++) {
+      t = terrain[idx(x, y)];
+      cx = isoX(x, y); cy = isoY(x, y) + HH;
+      if (t === T_GRASS || t === T_TREE) {
+        var n = 3 + ((x * 13 + y * 7) % 4);
+        for (var i = 0; i < n; i++) {
+          var px = cx + (rnd() - 0.5) * 52;
+          var py = cy + (rnd() - 0.5) * 24;
+          tctx.strokeStyle = rnd() > 0.5 ? 'rgba(112,164,74,.5)' : 'rgba(62,102,44,.45)';
+          tctx.lineWidth = 1.2;
+          tctx.beginPath();
+          tctx.moveTo(px, py);
+          tctx.lineTo(px + (rnd() - 0.5) * 4, py - 3 - rnd() * 4);
+          tctx.stroke();
+        }
+        if (rnd() > 0.93) {
+          tctx.fillStyle = rnd() > 0.5 ? 'rgba(240,226,140,.75)' : 'rgba(232,240,232,.7)';
+          var fx = cx + (rnd() - 0.5) * 44, fy = cy + (rnd() - 0.5) * 20;
+          tctx.beginPath(); tctx.arc(fx, fy, 1.5, 0, 6.283); tctx.fill();
+        }
+        if (rnd() > 0.88) {
+          tctx.fillStyle = 'rgba(70,60,40,.30)';
+          tctx.beginPath();
+          tctx.ellipse(cx + (rnd() - 0.5) * 40, cy + (rnd() - 0.5) * 18, 5 + rnd() * 4, 2.4, 0, 0, 6.283);
+          tctx.fill();
+        }
+      } else if (t === T_SAND) {
+        for (var j = 0; j < 2; j++) {
+          tctx.fillStyle = 'rgba(120,104,70,.28)';
+          tctx.beginPath();
+          tctx.ellipse(cx + (rnd() - 0.5) * 44, cy + (rnd() - 0.5) * 20, 1.8, 1.2, 0, 0, 6.283);
+          tctx.fill();
+        }
+      } else if (t === T_ROCK) {
+        for (var m = 0; m < 3; m++) {
+          tctx.fillStyle = m % 2 ? 'rgba(60,56,48,.35)' : 'rgba(190,184,170,.22)';
+          tctx.beginPath();
+          tctx.ellipse(cx + (rnd() - 0.5) * 46, cy + (rnd() - 0.5) * 20, 2.6, 1.8, rnd(), 0, 6.283);
+          tctx.fill();
+        }
+      }
+    }
+  }
+
+  /* 3ب) حبيبات دقيقة تكسر أي خط للبلاط */
+  for (y = 0; y < MAP; y++) {
+    for (x = 0; x < MAP; x++) {
+      cx = isoX(x, y); cy = isoY(x, y) + HH;
+      for (var sp = 0; sp < 7; sp++) {
+        var sx2 = cx + (rnd() - 0.5) * TW;
+        var sy2 = cy + (rnd() - 0.5) * TH;
+        tctx.fillStyle = rnd() > 0.5 ? 'rgba(255,255,220,.05)' : 'rgba(18,34,12,.055)';
+        tctx.fillRect(sx2, sy2, 1.7, 1.7);
+      }
+    }
+  }
+
+  /* 3ج) تعتيم أطراف الخريطة */
+  var vcx = isoX(MAP / 2, MAP / 2), vcy = isoY(MAP / 2, MAP / 2);
+  var vg = tctx.createRadialGradient(vcx, vcy, WORLD_W * 0.18, vcx, vcy, WORLD_W * 0.62);
+  vg.addColorStop(0, 'rgba(10,18,6,0)');
+  vg.addColorStop(1, 'rgba(10,18,6,.30)');
+  tctx.fillStyle = vg;
+  tctx.fillRect(0, 0, WORLD_W, WORLD_H);
+
+  /* 4) حواف الجرف عند حدود الخريطة */
+  var cliff = '#5a5147', cliff2 = '#463f36', cliff3 = '#6d6459';
+  for (var i = 0; i < MAP; i++) {
+    // الضلعان الجنوبي والشرقي هما الظاهران
+    var pA = [isoX(i, MAP), isoY(i, MAP)], pB = [isoX(i + 1, MAP), isoY(i + 1, MAP)];
+    tctx.fillStyle = cliff;
+    tctx.beginPath();
+    tctx.moveTo(pA[0], pA[1]); tctx.lineTo(pB[0], pB[1]);
+    tctx.lineTo(pB[0], pB[1] + 22); tctx.lineTo(pA[0], pA[1] + 22);
+    tctx.closePath(); tctx.fill();
+    tctx.fillStyle = cliff2;
+    tctx.beginPath();
+    tctx.moveTo(pA[0], pA[1] + 22); tctx.lineTo(pB[0], pB[1] + 22);
+    tctx.lineTo(pB[0], pB[1] + 30); tctx.lineTo(pA[0], pA[1] + 30);
+    tctx.closePath(); tctx.fill();
+    var qA = [isoX(MAP, i), isoY(MAP, i)], qB = [isoX(MAP, i + 1), isoY(MAP, i + 1)];
+    tctx.fillStyle = cliff3;
+    tctx.beginPath();
+    tctx.moveTo(qA[0], qA[1]); tctx.lineTo(qB[0], qB[1]);
+    tctx.lineTo(qB[0], qB[1] + 22); tctx.lineTo(qA[0], qA[1] + 22);
+    tctx.closePath(); tctx.fill();
+    tctx.fillStyle = cliff2;
+    tctx.beginPath();
+    tctx.moveTo(qA[0], qA[1] + 22); tctx.lineTo(qB[0], qB[1] + 22);
+    tctx.lineTo(qB[0], qB[1] + 30); tctx.lineTo(qA[0], qA[1] + 30);
+    tctx.closePath(); tctx.fill();
+    if (i % 3 === 0) {
+      tctx.strokeStyle = 'rgba(30,26,20,.45)';
+      tctx.lineWidth = 1.4;
+      tctx.beginPath();
+      tctx.moveTo(pA[0], pA[1]); tctx.lineTo(pA[0] + 3, pA[1] + 22);
+      tctx.moveTo(qA[0], qA[1]); tctx.lineTo(qA[0] - 3, qA[1] + 22);
+      tctx.stroke();
+    }
+  }
+
+  pathDirty = true;
+  bakePaths();
+};
+
+/* ---------------- المسارات الترابية والساحة المرصوفة ---------------- */
+function bakePaths() {
+  if (!pctx || !G) return;
+  pctx.clearRect(0, 0, WORLD_W, WORLD_H);
+  pathMask.fill(0);
+
+  /* الساحة: كل بلاطة داخل السور (بداية من القصر) */
+  var inside = new Uint8Array(MAP * MAP);
+  var k = G.keep;
+  if (k) {
+    var q = [], head = 0;
+    var sx = Math.floor(k.x + k.w / 2), sy = Math.floor(k.y + k.h / 2);
+    if (inMap(sx, sy)) { inside[idx(sx, sy)] = 1; q.push(sx, sy); }
+    var guard = 0;
+    while (head < q.length && guard++ < 2500) {
+      var cx = q[head++], cy = q[head++];
+      for (var d = 0; d < 4; d++) {
+        var nx = cx + N4[d][0], ny = cy + N4[d][1];
+        if (!inMap(nx, ny)) continue;
+        var id = idx(nx, ny);
+        if (inside[id]) continue;
+        if (blocked[id] === 1) continue;
+        if (blocked[id] === 2 && !gateAt[id]) continue;  // السور يقفل الساحة
+        inside[id] = 1;
+        q.push(nx, ny);
+      }
+    }
+  }
+
+  /* رسم البلاط المرصوف */
+  var rnd = mulberry32(mapSeed + 77);
+  for (var y = 0; y < MAP; y++) {
+    for (var x = 0; x < MAP; x++) {
+      var id2 = idx(x, y);
+      if (!inside[id2] || terrain[id2] === T_WATER) continue;
+      if (blocked[id2] === 2) continue;
+      var cx = isoX(x, y), cy = isoY(x, y);
+      var shade = (x + y) % 2 === 0 ? '#b8a888' : '#ae9e7e';
+      pctx.fillStyle = shade;
+      diamond(pctx, cx, cy, 1);
+      pctx.fill();
+      pctx.strokeStyle = 'rgba(96,84,62,.35)';
+      pctx.lineWidth = 1;
+      pctx.stroke();
+      pctx.fillStyle = 'rgba(255,255,255,.06)';
+      diamond(pctx, cx, cy + 1, 6);
+      pctx.fill();
+    }
+  }
+
+  /* مسارات: من كل مبنى للقصر */
+  var list = G.buildings || [];
+  for (var i = 0; i < list.length; i++) {
+    var b = list[i];
+    if (b.type === 'wall' || b.type === 'tower' || b.type === 'gate' || b.type === 'keep') continue;
+    var bx = Math.floor(b.x + b.w / 2), by = Math.floor(b.y + b.h / 2);
+    var kp = G.keep;
+    if (!kp) continue;
+    var path = findPath(bx, by, Math.floor(kp.x + kp.w / 2), Math.floor(kp.y + kp.h / 2), true);
+    if (!path || !path.length) continue;
+    for (var s = 0; s < path.length; s += 2) {
+      var px = path[s], py = path[s + 1];
+      if (!inMap(px, py)) continue;
+      pathMask[idx(px, py)] = 1;
+    }
+  }
+  // طريق من البوابة للقصر
+  for (var bi2 = 0; bi2 < list.length; bi2++) {
+    if (list[bi2].type !== 'gate') continue;
+    var gb = list[bi2];
+    var gp = findPath(Math.floor(gb.x + gb.w / 2), Math.floor(gb.y + gb.h / 2), Math.floor(G.keep.x + 1), Math.floor(G.keep.y + 1), true);
+    if (gp) for (var s2 = 0; s2 < gp.length; s2 += 2) if (inMap(gp[s2], gp[s2 + 1])) pathMask[idx(gp[s2], gp[s2 + 1])] = 1;
+  }
+
+  for (var yy = 0; yy < MAP; yy++) {
+    for (var xx = 0; xx < MAP; xx++) {
+      if (!pathMask[idx(xx, yy)]) continue;
+      if (terrain[idx(xx, yy)] === T_WATER) continue;
+      var pcx = isoX(xx, yy), pcy = isoY(xx, yy);
+      pctx.fillStyle = rnd() > 0.5 ? '#a58454' : '#9a7a4c';
+      diamond(pctx, pcx, pcy, 0);
+      pctx.fill();
+      // حصى على الطريق
+      for (var r3 = 0; r3 < 3; r3++) {
+        pctx.fillStyle = 'rgba(210,196,166,.35)';
+        pctx.beginPath();
+        pctx.ellipse(pcx + (rnd() - 0.5) * 40, pcy + TH / 2 + (rnd() - 0.5) * 16, 1.6, 1.1, 0, 0, 6.283);
+        pctx.fill();
+      }
+    }
+  }
+
+  /* دعامات وأشياء صغيرة في الساحة */
+  var props = [[], []];
+  for (var y2 = 0; y2 < MAP; y2++) {
+    for (var x2 = 0; x2 < MAP; x2++) {
+      var id3 = idx(x2, y2);
+      if (!inside[id3] || blocked[id3] !== 0) continue;
+      if (tnoise(x2 * 3.1, y2 * 1.7, mapSeed) > 0.93) props[0].push([x2, y2]);
+    }
+  }
+  for (var pi = 0; pi < props[0].length && pi < 9; pi++) {
+    var pp = props[0][pi];
+    var wx = isoX(pp[0] + 0.5, pp[1] + 0.5), wy = isoY(pp[0] + 0.5, pp[1] + 0.5);
+    if (pi % 3 === 0) {
+      // برميل
+      pctx.fillStyle = '#7a5330';
+      pctx.beginPath(); pctx.ellipse(wx, wy - 5, 4.6, 5.4, 0, 0, 6.283); pctx.fill();
+      pctx.fillStyle = '#9c6f42';
+      pctx.beginPath(); pctx.ellipse(wx, wy - 7, 4.2, 4.6, 0, 0, 6.283); pctx.fill();
+      pctx.strokeStyle = 'rgba(50,34,18,.6)'; pctx.lineWidth = 1;
+      pctx.beginPath(); pctx.moveTo(wx - 4, wy - 6); pctx.lineTo(wx + 4, wy - 6); pctx.stroke();
+    } else if (pi % 3 === 1) {
+      // صندوق
+      pctx.fillStyle = '#8a5f36';
+      pctx.fillRect(wx - 5, wy - 10, 10, 9);
+      pctx.fillStyle = '#a9764a';
+      pctx.fillRect(wx - 5, wy - 10, 10, 3);
+      pctx.strokeStyle = 'rgba(40,26,12,.5)';
+      pctx.strokeRect(wx - 5, wy - 10, 10, 9);
+    } else {
+      // جرة
+      pctx.fillStyle = '#a86a3e';
+      pctx.beginPath(); pctx.ellipse(wx, wy - 4, 3.6, 4.4, 0, 0, 6.283); pctx.fill();
+      pctx.fillStyle = '#c78a56';
+      pctx.beginPath(); pctx.ellipse(wx - 1, wy - 6, 2, 2.2, 0, 0, 6.283); pctx.fill();
+    }
+  }
+}
+
+/* رغوة الماء المتحركة */
+function drawWaterAnim() {
+  if (!shoreSegs.length) return;
+  var t = perfNow * 0.0016;
+  ctx.strokeStyle = 'rgba(220,244,248,.42)';
+  ctx.lineWidth = 1.6;
+  for (var i = 0; i < shoreSegs.length; i++) {
+    var s = shoreSegs[i];
+    if (!visible(s.x, s.y, 40)) continue;
+    var ph = t + s.s;
+    var a = 0.30 + 0.30 * Math.sin(ph * 2.2);
+    if (a <= 0.06) continue;
+    ctx.globalAlpha = a;
+    ctx.beginPath();
+    var w = 7 + Math.sin(ph) * 3;
+    ctx.moveTo(s.x - w, s.y + 1);
+    ctx.quadraticCurveTo(s.x, s.y - 2.5 + Math.sin(ph * 1.7) * 1.4, s.x + w, s.y + 1);
+    ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+/* ==========================================================================
+   المباني: حجر بحواف، قرميد، مداخل حديد، ظل وارتكاز
+   ========================================================================== */
+
+function sh(hex, f) {
+  var c = parseInt(hex.slice(1), 16);
+  var r = clamp(Math.round(((c >> 16) & 255) * f), 0, 255);
+  var g2 = clamp(Math.round(((c >> 8) & 255) * f), 0, 255);
+  var b = clamp(Math.round((c & 255) * f), 0, 255);
+  return 'rgb(' + r + ',' + g2 + ',' + b + ')';
+}
+
+makeSprite = function (type) {
+  var d = BUILD[type];
+  var w = d.w, h = d.h, H = d.hgt;
+  var PAD = 30;
+  var sw = Math.ceil((w + h) * TW / 2) + 10;
+  var shh = Math.ceil((w + h) * TH / 2 + H + PAD + 12);
+  var ox = Math.ceil(h * TW / 2) + 5;
+  var oy = Math.ceil(H + PAD);
+
+  var cv2 = document.createElement('canvas');
+  cv2.width = sw; cv2.height = shh;
+  var g = cv2.getContext('2d');
+  var rnd = mulberry32(1337 + type.length * 97 + w * 13);
+
+  function L(tx, ty) { return [ox + (tx - ty) * (TW / 2), oy + (tx + ty) * (TH / 2)]; }
+  function facePts(x0, y0, ww, hh, hgt, base, side) {
+    // side 'L' = الضلع الجنوبي الغربي، 'R' = الجنوبي الشرقي
+    var a, b, c, e;
+    if (side === 'L') { a = L(x0, y0 + hh); b = L(x0 + ww, y0 + hh); }
+    else { a = L(x0 + ww, y0 + hh); b = L(x0 + ww, y0); }
+    var yb = (base || 0), yt = (base || 0) + hgt;
+    return [[a[0], a[1] - yb], [b[0], b[1] - yb], [b[0], b[1] - yt], [a[0], a[1] - yt]];
+  }
+  function fillPts(pts, fill, stroke, lw) {
+    poly(g, pts, fill, stroke || null, lw || 1);
+  }
+  function clipFace(pts) {
+    g.save();
+    g.beginPath();
+    g.moveTo(pts[0][0], pts[0][1]);
+    for (var i = 1; i < pts.length; i++) g.lineTo(pts[i][0], pts[i][1]);
+    g.closePath();
+    g.clip();
+  }
+  /* مداميك الحجر */
+  function courses(pts, rows, baseCol, seed) {
+    clipFace(pts);
+    var x0 = pts[3][0], y0 = pts[3][1], x1 = pts[2][0], y1 = pts[2][1];
+    var top = Math.min(y0, y1), bot = Math.max(pts[0][1], pts[1][1]);
+    var step = (bot - top) / rows;
+    for (var r = 1; r < rows; r++) {
+      var yy = bot - step * r;
+      g.strokeStyle = 'rgba(58,44,26,.22)';
+      g.lineWidth = 1;
+      g.beginPath();
+      g.moveTo(Math.min(x0, x1) - 40, yy);
+      g.lineTo(Math.max(x0, x1) + 40, yy);
+      g.stroke();
+      // وصلات رأسية متبادلة
+      var jn = 2 + (r % 2);
+      for (var j = 0; j < jn; j++) {
+        var f = (j + (r % 2) * 0.5) / jn + (rnd() - 0.5) * 0.06;
+        var px = Math.min(x0, x1) + f * (Math.max(x0, x1) - Math.min(x0, x1));
+        g.beginPath();
+        g.moveTo(px, yy);
+        g.lineTo(px + (rnd() - 0.5) * 3, yy + step);
+        g.stroke();
+      }
+    }
+    // إضاءة أعلى المدماك
+    g.strokeStyle = 'rgba(255,246,220,.16)';
+    g.beginPath();
+    g.moveTo(Math.min(x0, x1) - 40, top + 1.5);
+    g.lineTo(Math.max(x0, x1) + 40, top + 1.5);
+    g.stroke();
+    g.restore();
+  }
+  /* شباك مقوّس */
+  function winArch(px, py, wpx, hpx, lit) {
+    g.fillStyle = 'rgba(30,20,10,.30)';
+    g.beginPath();
+    g.moveTo(px - wpx / 2 - 1.5, py);
+    g.lineTo(px - wpx / 2 - 1.5, py - hpx + wpx * 0.5);
+    g.arc(px, py - hpx + wpx * 0.5, wpx / 2 + 1.5, Math.PI, 0);
+    g.lineTo(px + wpx / 2 + 1.5, py);
+    g.closePath(); g.fill();
+    g.fillStyle = lit || '#2b1d10';
+    g.beginPath();
+    g.moveTo(px - wpx / 2, py);
+    g.lineTo(px - wpx / 2, py - hpx + wpx * 0.5);
+    g.arc(px, py - hpx + wpx * 0.5, wpx / 2, Math.PI, 0);
+    g.lineTo(px + wpx / 2, py);
+    g.closePath(); g.fill();
+    g.strokeStyle = 'rgba(40,28,14,.55)'; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(px, py); g.lineTo(px, py - hpx + 1); g.stroke();
+  }
+  /* باب خشب بأشرطة حديد */
+  function door(px, py, wpx, hpx, c1, c2) {
+    g.fillStyle = c2 || '#2a1c0e';
+    g.beginPath();
+    g.moveTo(px - wpx / 2 - 2, py);
+    g.lineTo(px - wpx / 2 - 2, py - hpx + wpx * 0.42);
+    g.arc(px, py - hpx + wpx * 0.42, wpx / 2 + 2, Math.PI, 0);
+    g.lineTo(px + wpx / 2 + 2, py);
+    g.closePath(); g.fill();
+    g.fillStyle = c1 || '#5b3a1c';
+    g.beginPath();
+    g.moveTo(px - wpx / 2, py);
+    g.lineTo(px - wpx / 2, py - hpx + wpx * 0.42);
+    g.arc(px, py - hpx + wpx * 0.42, wpx / 2, Math.PI, 0);
+    g.lineTo(px + wpx / 2, py);
+    g.closePath(); g.fill();
+    g.strokeStyle = 'rgba(30,18,8,.45)'; g.lineWidth = 1;
+    for (var i = 1; i < 4; i++) {
+      var xx = px - wpx / 2 + (wpx * i) / 4;
+      g.beginPath(); g.moveTo(xx, py); g.lineTo(xx, py - hpx + 1); g.stroke();
+    }
+    g.strokeStyle = 'rgba(70,70,74,.9)'; g.lineWidth = 1.6;
+    g.beginPath();
+    g.moveTo(px - wpx / 2, py - hpx * 0.32); g.lineTo(px + wpx / 2, py - hpx * 0.32);
+    g.moveTo(px - wpx / 2, py - hpx * 0.72); g.lineTo(px + wpx / 2, py - hpx * 0.72);
+    g.stroke();
+    g.fillStyle = '#c9b98a';
+    g.beginPath(); g.arc(px + wpx * 0.28, py - hpx * 0.5, 1.4, 0, 6.283); g.fill();
+  }
+  /* صندوق بحجر */
+  function stoneBox(x0, y0, ww, hh, hgt, top, left, right, base, rows) {
+    var fL = facePts(x0, y0, ww, hh, hgt, base, 'L');
+    var fR = facePts(x0, y0, ww, hh, hgt, base, 'R');
+    fillPts(fL, left);
+    fillPts(fR, right);
+    if (rows !== 0) {
+      courses(fL, rows || 4, left, 1);
+      courses(fR, rows || 4, right, 2);
+    }
+    var a = L(x0, y0), b = L(x0 + ww, y0), c = L(x0 + ww, y0 + hh), e = L(x0, y0 + hh);
+    var yt = (base || 0) + hgt;
+    fillPts([[a[0], a[1] - yt], [b[0], b[1] - yt], [c[0], c[1] - yt], [e[0], e[1] - yt]], top);
+    return { fL: fL, fR: fR };
+  }
+  /* شرفات لها سماكة وظل */
+  function merlons(x0, y0, ww, hh, base, mh, top, left, right, size, step) {
+    size = size || 0.24; step = step || 0.44;
+    for (var t = 0.06; t + size <= ww; t += step) {
+      var m = stoneBox(x0 + t, y0 + hh - size, size, size, mh, top, left, right, base, 0);
+      fillPts(m.fL, sh(left, 0.82));
+      fillPts(m.fR, sh(right, 0.9));
+    }
+    for (var t2 = 0.06; t2 + size <= hh; t2 += step) {
+      var m2 = stoneBox(x0 + ww - size, y0 + t2, size, size, mh, top, left, right, base, 0);
+      fillPts(m2.fL, sh(left, 0.82));
+      fillPts(m2.fR, sh(right, 0.9));
+    }
+  }
+  /* سقف قرميد بحرف */
+  function tileRoof(x0, y0, ww, hh, base, peak, c1, c2, c3) {
+    var a = L(x0, y0), b = L(x0 + ww, y0), c = L(x0 + ww, y0 + hh), e = L(x0, y0 + hh);
+    var ap = L(x0 + ww / 2, y0 + hh / 2);
+    // الوجهان
+    poly(g, [[e[0], e[1] - base], [c[0], c[1] - base], [ap[0], ap[1] - base - peak]], c1, 'rgba(40,20,10,.35)', 1);
+    poly(g, [[c[0], c[1] - base], [b[0], b[1] - base], [ap[0], ap[1] - base - peak]], c2, 'rgba(40,20,10,.35)', 1);
+    // صفوف القرميد
+    g.save();
+    g.beginPath();
+    g.moveTo(e[0], e[1] - base); g.lineTo(c[0], c[1] - base); g.lineTo(ap[0], ap[1] - base - peak);
+    g.closePath(); g.clip();
+    for (var r = 1; r < 5; r++) {
+      var f = r / 5;
+      var px1 = lerp(e[0], ap[0], f), py1 = lerp(e[1] - base, ap[1] - base - peak, f);
+      var px2 = lerp(c[0], ap[0], f), py2 = lerp(c[1] - base, ap[1] - base - peak, f);
+      g.strokeStyle = 'rgba(40,18,8,.28)'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(px1, py1); g.lineTo(px2, py2); g.stroke();
+    }
+    g.restore();
+    g.save();
+    g.beginPath();
+    g.moveTo(c[0], c[1] - base); g.lineTo(b[0], b[1] - base); g.lineTo(ap[0], ap[1] - base - peak);
+    g.closePath(); g.clip();
+    for (var r2 = 1; r2 < 5; r2++) {
+      var f2 = r2 / 5;
+      var qx1 = lerp(c[0], ap[0], f2), qy1 = lerp(c[1] - base, ap[1] - base - peak, f2);
+      var qx2 = lerp(b[0], ap[0], f2), qy2 = lerp(b[1] - base, ap[1] - base - peak, f2);
+      g.strokeStyle = 'rgba(40,18,8,.22)'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(qx1, qy1); g.lineTo(qx2, qy2); g.stroke();
+    }
+    g.restore();
+    // الحرف
+    g.strokeStyle = c3 || '#5a2f1c';
+    g.lineWidth = 2.4;
+    g.beginPath();
+    g.moveTo(e[0], e[1] - base); g.lineTo(ap[0], ap[1] - base - peak);
+    g.moveTo(c[0], c[1] - base); g.lineTo(ap[0], ap[1] - base - peak);
+    g.moveTo(b[0], b[1] - base); g.lineTo(ap[0], ap[1] - base - peak);
+    g.stroke();
+  }
+  function flag(tx, ty, height, color) {
+    var p = L(tx, ty);
+    var bx = p[0], by = p[1] - height;
+    g.strokeStyle = '#3f3120'; g.lineWidth = 1.8;
+    g.beginPath(); g.moveTo(bx, p[1] - height + 26); g.lineTo(bx, by); g.stroke();
+    g.fillStyle = color;
+    g.beginPath();
+    g.moveTo(bx, by);
+    g.quadraticCurveTo(bx + 9, by + 2, bx + 15, by + 5);
+    g.quadraticCurveTo(bx + 9, by + 8, bx, by + 11);
+    g.closePath(); g.fill();
+    g.fillStyle = 'rgba(255,255,255,.30)';
+    g.beginPath(); g.moveTo(bx, by + 1); g.quadraticCurveTo(bx + 8, by + 3, bx + 12, by + 5); g.lineTo(bx, by + 5); g.closePath(); g.fill();
+    g.fillStyle = '#e8c552';
+    g.beginPath(); g.arc(bx, by - 1.6, 1.5, 0, 6.283); g.fill();
+  }
+  function ao(x0, y0, ww, hh, base) {
+    var a = L(x0, y0), b = L(x0 + ww, y0), c = L(x0 + ww, y0 + hh), e = L(x0, y0 + hh);
+    var yt = base || 0;
+    g.fillStyle = 'rgba(24,18,10,.30)';
+    g.beginPath();
+    g.moveTo(a[0], a[1] - yt + 3);
+    g.lineTo(b[0], b[1] - yt + 3);
+    g.lineTo(c[0], c[1] - yt + 3);
+    g.lineTo(e[0], e[1] - yt + 3);
+    g.closePath(); g.fill();
+  }
+
+  var STONE_T = '#e6d6b4', STONE_L = '#a8946f', STONE_R = '#c4b18c';
+
+  /* الظل على الأرض */
+  var c0 = L(w / 2, h / 2);
+  g.fillStyle = 'rgba(18,26,10,.20)';
+  g.beginPath();
+  g.ellipse(c0[0] + 4, c0[1] + 3, (w + h) * 10.8, (w + h) * 5.4, 0, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = 'rgba(14,20,8,.20)';
+  g.beginPath();
+  g.ellipse(c0[0], c0[1] + 1, (w + h) * 9.4, (w + h) * 4.6, 0, 0, Math.PI * 2);
+  g.fill();
+
+  if (type === 'wall') {
+    ao(0.04, 0.04, 0.92, 0.92);
+    var f = stoneBox(0.04, 0.04, 0.92, 0.92, 30, STONE_T, STONE_L, STONE_R, 0, 3);
+    // حافة السطح
+    g.strokeStyle = 'rgba(255,248,224,.35)'; g.lineWidth = 1.4;
+    var t1 = L(0.04, 0.04), t2 = L(0.96, 0.04), t3 = L(0.96, 0.96);
+    g.beginPath(); g.moveTo(t1[0], t1[1] - 30); g.lineTo(t3[0], t3[1] - 30); g.stroke();
+    merlons(0.04, 0.04, 0.92, 0.92, 30, 11, '#efe1c2', '#a8946f', '#c4b18c', 0.24, 0.40);
+    // فتحة سهم
+    var s1 = L(0.96, 0.42);
+    winArch(s1[0], s1[1] - 6, 4, 11, '#20150a');
+    // طحلب
+    g.fillStyle = 'rgba(74,104,54,.22)';
+    g.beginPath(); g.ellipse(f.fL[0][0] + 22, f.fL[0][1] - 2, 14, 4, 0, 0, 6.283); g.fill();
+  } else if (type === 'tower') {
+    ao(0.1, 0.1, 0.8, 0.8);
+    stoneBox(0.12, 0.12, 0.76, 0.76, 56, '#d3c19c', '#937f5f', '#b09c79', 0, 6);
+    // شرفة مسننة
+    stoneBox(-0.02, -0.02, 1.04, 1.04, 12, '#e8d8b6', '#9a8664', '#bcaa86', 56, 2);
+    merlons(-0.02, -0.02, 1.04, 1.04, 68, 10, '#f0e2c4', '#9a8664', '#bcaa86', 0.22, 0.38);
+    var fw = L(1.04, 0.52);
+    winArch(fw[0], fw[1] - 22, 5, 13, '#1f1409');
+    var fw2 = L(1.04, 0.52);
+    winArch(fw2[0], fw2[1] - 42, 4.5, 11, '#1f1409');
+    flag(0.5, 0.5, 108, '#2f6b3a');
+  } else if (type === 'gate') {
+    ao(0, 0.04, 2, 0.92);
+    stoneBox(0, 0.06, 2, 0.88, 44, '#dccaa6', '#9a8767', '#bcaa86', 0, 4);
+    merlons(0, 0.06, 2, 0.88, 44, 10, '#e8d8b6', '#9a8767', '#bcaa86', 0.22, 0.4);
+    // بوابة مقوسة
+    var gA = L(2, 0.12), gB = L(2, 0.88);
+    var gx = (gA[0] + gB[0]) / 2, gy = gA[1] + 2;
+    door(gx, gy, 20, 30, '#5b3a1c', '#241708');
+    // برج البوابة
+    stoneBox(1.6, 0.06, 0.4, 0.88, 58, '#d6c39e', '#8f7b5b', '#b09c79', 0, 5);
+    merlons(1.6, 0.06, 0.4, 0.88, 58, 9, '#e4d4b2', '#8f7b5b', '#b09c79', 0.2, 0.3);
+    flag(1.8, 0.5, 100, '#7a2f2a');
+  } else if (type === 'keep') {
+    ao(-0.02, -0.02, 3.04, 3.04);
+    stoneBox(-0.02, -0.02, 3.04, 3.04, 22, '#c9b691', '#8a7859', '#a89476', 0, 3);
+    stoneBox(0.24, 0.24, 2.52, 2.52, 58, '#e6d6b2', '#9d8a69', '#c0ad8a', 22, 6);
+    merlons(0.24, 0.24, 2.52, 2.52, 80, 12, '#f0e2c4', '#9d8a69', '#c0ad8a', 0.24, 0.4);
+    stoneBox(0.85, 0.85, 1.3, 1.3, 30, '#ecdcb8', '#a89572', '#cbb896', 80, 2);
+    // القبة
+    var dc = L(1.5, 1.5);
+    var topY = dc[1] - 110;
+    g.fillStyle = '#2f6b3a';
+    g.beginPath(); g.ellipse(dc[0], topY, 21, 24, 0, Math.PI, Math.PI * 2); g.fill();
+    g.strokeStyle = 'rgba(20,50,26,.45)'; g.lineWidth = 1.2;
+    for (var rb = -2; rb <= 2; rb++) {
+      g.beginPath();
+      g.ellipse(dc[0], topY, 21 * Math.abs(rb) * 0.42 + 2, 24, 0, Math.PI, Math.PI * 2);
+      g.stroke();
+    }
+    g.fillStyle = 'rgba(255,255,255,.20)';
+    g.beginPath(); g.ellipse(dc[0] - 7, topY - 10, 6, 7, 0, Math.PI, Math.PI * 2); g.fill();
+    g.fillStyle = '#25552e';
+    g.beginPath(); g.ellipse(dc[0], topY, 21, 6, 0, 0, Math.PI); g.fill();
+    g.strokeStyle = '#e8c552'; g.lineWidth = 2.6;
+    g.beginPath(); g.arc(dc[0], topY - 30, 5.5, 0.6, 5.2); g.stroke();
+    function minaret(mx, my) {
+      stoneBox(mx, my, 0.3, 0.3, 118, '#ecdcb8', '#a08d6c', '#c4b18e', 0, 5);
+      var c = L(mx + 0.15, my + 0.15);
+      g.fillStyle = '#d8c8a4';
+      g.beginPath(); g.ellipse(c[0], c[1] - 96, 5.4, 2.2, 0, 0, 6.283); g.fill();
+      g.fillStyle = '#2f6b3a';
+      g.beginPath(); g.ellipse(c[0], c[1] - 118, 5.4, 6.6, 0, Math.PI, Math.PI * 2); g.fill();
+      g.fillStyle = '#e8c552';
+      g.beginPath(); g.arc(c[0], c[1] - 128, 1.7, 0, 6.283); g.fill();
+    }
+    minaret(0.34, 2.36);
+    minaret(2.36, 0.34);
+    // نوافذ مقوسة
+    var vv = L(3.06, 0.85); winArch(vv[0], vv[1] - 30, 5, 12, '#2a1c10');
+    var vv2 = L(3.06, 1.35); winArch(vv2[0], vv2[1] - 30, 5, 12, '#2a1c10');
+    var vv3 = L(3.06, 1.85); winArch(vv3[0], vv3[1] - 30, 5, 12, '#2a1c10');
+    var vv4 = L(3.06, 2.35); winArch(vv4[0], vv4[1] - 30, 5, 12, '#2a1c10');
+    // البوابة الكبيرة
+    var kp = L(3.06, 1.6);
+    door(kp[0], kp[1] - 22, 26, 34, '#5b3a1c', '#241708');
+    flag(0.5, 0.5, 172, '#d8b24a');
+  } else if (type === 'house') {
+    ao(0.18, 0.18, 1.64, 1.64);
+    stoneBox(0.2, 0.2, 1.6, 1.6, 26, '#e6d6b2', '#b3a081', '#cbb996', 0, 3);
+    tileRoof(0.02, 0.02, 1.96, 1.96, 26, 36, '#b04c2f', '#8e3a24', '#6a2a18');
+    // مدخنة
+    var ch = L(1.62, 0.55);
+    g.fillStyle = '#8a6a4a';
+    g.fillRect(ch[0] - 4, ch[1] - 66, 8, 16);
+    g.fillStyle = '#6b503a';
+    g.fillRect(ch[0] - 4, ch[1] - 66, 8, 3);
+    var dh = L(1.98, 1.1);
+    door(dh[0], dh[1] - 4, 15, 20, '#5b3a1c');
+    var wh = L(1.98, 0.6);
+    winArch(wh[0], wh[1] - 8, 6, 9, '#2a1c10');
+  } else if (type === 'farm') {
+    var fa = L(0.02, 0.02), fb = L(2.98, 0.02), fc = L(2.98, 1.98), fd = L(0.02, 1.98);
+    g.fillStyle = '#8f6c37';
+    poly(g, [[fd[0], fd[1]], [fc[0], fc[1]], [fb[0], fb[1]], [fa[0], fa[1]]], '#8f6c37', 'rgba(50,36,18,.35)', 1);
+    for (var i = 0; i < 8; i++) {
+      var tt = 0.08 + i * 0.36;
+      var r1 = L(tt, 0.12), r2 = L(tt, 1.88);
+      g.strokeStyle = '#6f5228'; g.lineWidth = 4.2;
+      g.beginPath(); g.moveTo(r1[0], r1[1]); g.lineTo(r2[0], r2[1]); g.stroke();
+      g.strokeStyle = (i % 2) ? '#8fae42' : '#a9c456'; g.lineWidth = 2.6;
+      g.beginPath(); g.moveTo(r1[0], r1[1] - 1); g.lineTo(r2[0], r2[1] - 1); g.stroke();
+    }
+    g.strokeStyle = '#6b4a24'; g.lineWidth = 1.8;
+    var posts = [[0.02, 0.02], [1.5, 0.02], [2.98, 0.02], [2.98, 1.98], [1.5, 1.98], [0.02, 1.98]];
+    for (var pi = 0; pi < posts.length; pi++) {
+      var pp = L(posts[pi][0], posts[pi][1]);
+      g.beginPath(); g.moveTo(pp[0], pp[1]); g.lineTo(pp[0], pp[1] - 13); g.stroke();
+    }
+    // فزاعة
+    var sc = L(2.5, 0.5);
+    g.strokeStyle = '#7a5a34'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(sc[0], sc[1]); g.lineTo(sc[0], sc[1] - 22); g.stroke();
+    g.beginPath(); g.moveTo(sc[0] - 7, sc[1] - 15); g.lineTo(sc[0] + 7, sc[1] - 15); g.stroke();
+    g.fillStyle = '#c8a13f';
+    g.beginPath(); g.arc(sc[0], sc[1] - 24, 3.4, 0, 6.283); g.fill();
+  } else if (type === 'wood') {
+    ao(0.2, 0.2, 1.5, 1.5);
+    stoneBox(0.32, 0.32, 1.26, 1.26, 22, '#a9764a', '#7b5330', '#94663c', 0, 3);
+    // ألواح الجدران
+    clipFace(facePts(0.32, 0.32, 1.26, 1.26, 22, 0, 'L'));
+    for (var lp2 = 0; lp2 < 5; lp2++) {
+      var q = L(0.32, 0.32 + lp2 * 0.26);
+      g.strokeStyle = 'rgba(50,32,16,.30)'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(q[0] - 30, q[1]); g.lineTo(q[0] + 30, q[1] - 14); g.stroke();
+    }
+    g.restore();
+    tileRoof(0.2, 0.2, 1.5, 1.5, 22, 30, '#6b4527', '#553618', '#3f2812');
+    // جذوع
+    for (var lg = 0; lg < 4; lg++) {
+      var lq = L(1.78, 0.45 + lg * 0.26);
+      g.fillStyle = '#8a5f36';
+      g.beginPath(); g.ellipse(lq[0], lq[1] - 3 - lg * 1.4, 7, 3.4, 0, 0, Math.PI * 2); g.fill();
+      g.fillStyle = '#c39b6b';
+      g.beginPath(); g.ellipse(lq[0], lq[1] - 3 - lg * 1.4, 3.2, 1.7, 0, 0, Math.PI * 2); g.fill();
+    }
+  } else if (type === 'quarry') {
+    var qa = L(0.06, 0.06), qb = L(1.94, 0.06), qc = L(1.94, 1.94), qd = L(0.06, 1.94);
+    poly(g, [[qd[0], qd[1]], [qc[0], qc[1]], [qb[0], qb[1]], [qa[0], qa[1]]], '#9a9184', 'rgba(40,36,30,.4)', 1);
+    for (var k2 = 0; k2 < 14; k2++) {
+      g.fillStyle = k2 % 2 ? 'rgba(60,56,48,.22)' : 'rgba(210,204,190,.16)';
+      g.beginPath();
+      g.ellipse(qa[0] + (rnd() - 0.5) * 100, qa[1] + 20 + (rnd() - 0.5) * 40, 4 + rnd() * 5, 2.6, rnd(), 0, 6.283);
+      g.fill();
+    }
+    var blocks = [[0.28, 0.4, 0.5], [0.95, 0.26, 0.4], [0.5, 1.08, 0.46], [1.16, 1.02, 0.34]];
+    for (var bi = 0; bi < blocks.length; bi++) {
+      var bb = blocks[bi];
+      stoneBox(bb[0], bb[1], bb[2], bb[2], 12 + bi * 4, '#c2b9a9', '#877e70', '#a49a8b', 10, 2);
+    }
+    // رافعة
+    var cp = L(1.72, 1.72);
+    g.strokeStyle = '#5a4632'; g.lineWidth = 2.4;
+    g.beginPath(); g.moveTo(cp[0], cp[1]); g.lineTo(cp[0], cp[1] - 30); g.lineTo(cp[0] + 14, cp[1] - 30); g.stroke();
+    g.strokeStyle = 'rgba(40,30,20,.8)'; g.lineWidth = 1;
+    g.beginPath(); g.moveTo(cp[0] + 14, cp[1] - 30); g.lineTo(cp[0] + 14, cp[1] - 18); g.stroke();
+    g.fillStyle = '#8d8477';
+    g.fillRect(cp[0] + 11, cp[1] - 18, 6, 5);
+  } else if (type === 'market') {
+    ao(0.22, 0.22, 1.56, 1.56);
+    stoneBox(0.26, 0.26, 1.48, 1.48, 18, '#ddcba6', '#a08d6b', '#c2ae8b', 0, 2);
+    // بضاعة
+    var gd = L(0.62, 0.62);
+    for (var gi = 0; gi < 5; gi++) {
+      g.fillStyle = ['#c14b3a', '#d9a53c', '#7fa63c'][gi % 3];
+      g.beginPath(); g.arc(gd[0] - 12 + gi * 6, gd[1] - 12 - (gi % 2) * 3, 2.6, 0, 6.283); g.fill();
+    }
+    // مظلة مخططة
+    var m1 = L(0.1, 0.1), m2 = L(1.9, 0.1), m3 = L(1.9, 1.9), m4 = L(0.1, 1.9);
+    var stripes = 7;
+    for (var s = 0; s < stripes; s++) {
+      var t0 = s / stripes, t1 = (s + 1) / stripes;
+      var p1 = [lerp(m1[0], m2[0], t0), lerp(m1[1], m2[1], t0)];
+      var p2 = [lerp(m1[0], m2[0], t1), lerp(m1[1], m2[1], t1)];
+      var p3 = [lerp(m4[0], m3[0], t1), lerp(m4[1], m3[1], t1)];
+      var p4 = [lerp(m4[0], m3[0], t0), lerp(m4[1], m3[1], t0)];
+      poly(g, [[p1[0], p1[1] - 48], [p2[0], p2[1] - 48], [p3[0], p3[1] - 34], [p4[0], p4[1] - 34]], (s % 2) ? '#c14b3a' : '#efe2c4', 'rgba(60,40,20,.18)', 0.6);
+    }
+    g.strokeStyle = '#6b4a24'; g.lineWidth = 1.6;
+    var legs = [[0.1, 0.1], [1.9, 0.1], [1.9, 1.9], [0.1, 1.9]];
+    for (var li = 0; li < legs.length; li++) {
+      var lq2 = L(legs[li][0], legs[li][1]);
+      g.beginPath(); g.moveTo(lq2[0], lq2[1]); g.lineTo(lq2[0], lq2[1] - 42); g.stroke();
+    }
+  } else if (type === 'barracks') {
+    ao(0.1, 0.1, 1.8, 1.8);
+    stoneBox(0.14, 0.14, 1.72, 1.72, 36, '#cebc9c', '#8d7b5c', '#ac9a7e', 0, 4);
+    tileRoof(0.02, 0.02, 1.96, 1.96, 36, 34, '#6a563c', '#54432d', '#3b2e1e');
+    flag(0.34, 0.34, 100, '#7a2f2a');
+    flag(1.66, 0.34, 96, '#7a2f2a');
+    var bd = L(2, 1.0);
+    door(bd[0], bd[1] - 4, 20, 26, '#5b3a1c');
+    // رف أسلحة
+    var wr = L(2, 0.35);
+    g.strokeStyle = '#7a5a34'; g.lineWidth = 1.6;
+    g.beginPath(); g.moveTo(wr[0] - 8, wr[1] - 14); g.lineTo(wr[0] + 8, wr[1] - 14); g.stroke();
+    for (var wi = 0; wi < 4; wi++) {
+      g.strokeStyle = '#8f8f92'; g.lineWidth = 1.2;
+      g.beginPath(); g.moveTo(wr[0] - 6 + wi * 4, wr[1] - 14); g.lineTo(wr[0] - 6 + wi * 4, wr[1] - 30); g.stroke();
+    }
+  }
+
+  return { c: cv2, ox: ox, oy: oy };
+};
+/* ==========================================================================
    الحزمة البصرية — تدمير ونار وليل وصوت ومقدمة سينمائية
    ========================================================================== */
 
@@ -3566,8 +4448,20 @@ function drawStone(p) {
 }
 
 /* --------------------------- 10) تحديث الإطار --------------------------- */
+var siegeHintT = 20;
 function fxUpdate(dt) {
   updatePool(dt);
+  siegeHintT -= dt;
+  if (siegeHintT <= 0 && G && G.started && G.enemies && G.enemies.length) {
+    for (var h = 0; h < G.enemies.length; h++) {
+      var en = G.enemies[h];
+      if (en.def && en.def.stone) {
+        toast('المنجنيق بره السور — اختار جيشك وابعته يكسره');
+        siegeHintT = 40;
+        break;
+      }
+    }
+  }
   for (var i = 0; i < G.enemies.length; i++) {
     var e = G.enemies[i];
     if (e.arm > 0) e.arm = Math.max(0, e.arm - dt * 1.7);
