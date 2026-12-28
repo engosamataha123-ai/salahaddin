@@ -438,7 +438,7 @@ function newGame() {
   G = {
     seed: mapSeed,
     t: 0,
-    res: { wood: 240, stone: 260, food: 170, gold: 170 },
+    res: { wood: 300, stone: 330, food: 210, gold: 240 },
     pop: 4, popCap: 10, happy: 62,
     buildings: [], units: [], enemies: [], workers: [],
     projectiles: [], parts: [],
@@ -638,6 +638,13 @@ function deposit(w) {
 /* ------------------------------- الاقتصاد والسكان ----------------------- */
 var ecoT = 0;
 function updateEconomy(dt) {
+  // دخل القصر الثابت
+  if (G.keep) {
+    G.res.gold += dt * 0.6;
+    G.res.wood += dt * 0.32;
+    G.res.stone += dt * 0.18;
+    G.res.food += dt * 0.12;
+  }
   // ضرائب السوق
   ecoT += dt;
   if (ecoT >= 2) {
@@ -1890,6 +1897,8 @@ function render(dt) {
   drawPlacement();
   drawMarkers();
   drawThreatIndicator();
+  drawSelectBox();
+  mmDraw(dt);
 }
 
 /* خط الأمر ومؤشر الهدف */
@@ -2057,6 +2066,17 @@ function onDown(e) {
   drag.id = pid(p);
   drag.sx = p.clientX; drag.sy = p.clientY;
   drag.camX = camX; drag.camY = camY;
+  drag.selBox = false;
+  if (!placing.type) {
+    var wq = screenToWorld(p.clientX, p.clientY);
+    var tq = pickTileF(wq.x, wq.y);
+    var nearU = null;
+    for (var ui = 0; ui < G.units.length; ui++) {
+      var uu = G.units[ui];
+      if (dist2(uu.x, uu.y, tq.x, tq.y) < 3.6) { nearU = uu; break; }
+    }
+    if (nearU) { drag.selBox = true; drag.bx = p.clientX; drag.by = p.clientY; }
+  }
 
   if (placing.type) {
     var w = screenToWorld(p.clientX, p.clientY);
@@ -2093,6 +2113,13 @@ function onMove(e) {
     return;
   }
   if (!drag.active) return;
+  if (drag.selBox && !placing.type) {
+    var pm = list[0];
+    var ddx = pm.clientX - drag.bx, ddy = pm.clientY - drag.by;
+    if (Math.abs(ddx) + Math.abs(ddy) > 8) drag.moved = true;
+    e.preventDefault();
+    return;
+  }
   var p = pointers[drag.id];
   if (!p) return;
   var dx = p.x - drag.sx, dy = p.y - drag.sy;
@@ -2130,6 +2157,11 @@ function onUp(e) {
     commitPlacement();
     drag.active = false;
     drag.moved = false;
+    return;
+  }
+  if (drag.active && drag.selBox && drag.moved) {
+    selectBox(drag.bx, drag.by, list[0] ? list[0].clientX : drag.bx, list[0] ? list[0].clientY : drag.by);
+    drag.active = false; drag.moved = false; drag.selBox = false;
     return;
   }
   if (drag.active && !drag.moved && list[0]) {
@@ -2382,6 +2414,7 @@ function toast(msg) {
 
 function updateHUD() {
   if (!G) return;
+  syncRepairBtn();
   $('v-wood').textContent = fmt(G.res.wood);
   $('v-stone').textContent = fmt(G.res.stone);
   $('v-food').textContent = fmt(G.res.food);
@@ -2738,6 +2771,8 @@ function step(dt) {
   G.t += dt;
   G.clock = (G.clock || 0) + dt;
   updateFires(dt);
+  updateRepairs(dt);
+  checkAutoReturn(dt);
   pathBudget = 3;
   pathBudgetA = 3;
   if (G.heroCool > 0) G.heroCool = Math.max(0, G.heroCool - dt);
@@ -4311,6 +4346,203 @@ function drawUnitHp(u, sx, sy) {
   ctx.fillRect(sx - w / 2, sy - oy + 0.5, w * r, 2.5);
 }
 /* ==========================================================================
+   سد فجوات اللعب: إصلاح، دخل مبكر، تحديد بالسحب، رجوع الجيش، خريطة مصغرة
+   ========================================================================== */
+
+/* ------------------------------ 1) الإصلاح ----------------------------- */
+function repairSelected() {
+  var b = G && G.selected;
+  if (!b || G.buildings.indexOf(b) < 0) { toast('المس مبنى الأول عشان تصلحه'); return; }
+  if (b.hp >= b.maxHp - 0.5) { toast('المبنى سليم مش محتاج إصلاح'); return; }
+  var need = b.maxHp - b.hp;
+  var cost = { wood: Math.ceil(need * 0.045), stone: Math.ceil(need * 0.085) };
+  if (!canAfford(cost)) { toast('محتاج ' + ar(cost.wood) + ' خشب و' + ar(cost.stone) + ' حجر للإصلاح'); return; }
+  pay(cost);
+  b.repTarget = Math.min(b.maxHp, b.hp + b.maxHp * 0.45);
+  b.rep = 1.1; b.repDur = 1.1;
+  toast('النجّارين بيصلّحوا ' + BUILD[b.type].name);
+  SND.build();
+  var cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  for (var i = 0; i < 4; i++) fxSpark(cx, cy, 6 + i * 3, 4);
+}
+
+function updateRepairs(dt) {
+  for (var i = 0; i < G.buildings.length; i++) {
+    var b = G.buildings[i];
+    if (!b.rep || b.rep <= 0) continue;
+    b.rep -= dt;
+    var k = clamp(1 - b.rep / b.repDur, 0, 1);
+    b.hp = lerp(b.repStartHp === undefined ? b.hp : b.repStartHp, b.repTarget, k);
+    if (b.repStartHp === undefined) b.repStartHp = b.hp;
+    if (b.rep <= 0) { b.hp = b.repTarget; b.rep = 0; b.repStartHp = undefined; b.repTarget = 0; }
+    if (Math.random() < dt * 6) {
+      fxSpark(b.x + b.w / 2, b.y + b.h / 2, 6, 2);
+    }
+  }
+}
+
+function syncRepairBtn() {
+  var btn = document.getElementById('btn-repair');
+  if (!btn) return;
+  var b = G && G.selected;
+  var show = !!(b && G.buildings.indexOf(b) >= 0 && b.hp < b.maxHp - 0.5);
+  btn.classList.toggle('hidden', !show);
+  if (show) {
+    var need = b.maxHp - b.hp;
+    var lbl = document.getElementById('repair-label');
+    if (lbl) lbl.textContent = 'إصلاح (' + ar(Math.ceil(need * 0.045)) + ' خشب · ' + ar(Math.ceil(need * 0.085)) + ' حجر)';
+  }
+}
+
+/* --------------------------- 2) تحديد بالسحب --------------------------- */
+function selectBox(x0, y0, x1, y1) {
+  var a = screenToWorld(Math.min(x0, x1), Math.min(y0, y1));
+  var b = screenToWorld(Math.max(x0, x1), Math.max(y0, y1));
+  var p0 = pickTile(a.x, a.y); var ax0 = p0.x, ay0 = p0.y;
+  var p1 = pickTile(b.x, b.y); var ax1 = p1.x, ay1 = p1.y;
+  var minx = Math.min(ax0, ax1) - 0.5, maxx = Math.max(ax0, ax1) + 1.5;
+  var miny = Math.min(ay0, ay1) - 0.5, maxy = Math.max(ay0, ay1) + 1.5;
+  var n = 0;
+  for (var i = 0; i < G.units.length; i++) {
+    var u = G.units[i];
+    if (u.x >= minx && u.x <= maxx && u.y >= miny && u.y <= maxy) {
+      if (!u.sel) { u.sel = true; G.sel.push(u); }
+      n++;
+    }
+  }
+  syncSelbar();
+  if (n) toast('اتحدد ' + ar(G.sel.length) + ' مقاتل');
+}
+
+function drawSelectBox() {
+  if (!drag.active || !drag.selBox || !drag.moved) return;
+  var p = pointers[drag.id];
+  if (!p) return;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  var x = Math.min(drag.bx, p.x), y = Math.min(drag.by, p.y);
+  var w = Math.abs(p.x - drag.bx), h = Math.abs(p.y - drag.by);
+  ctx.fillStyle = 'rgba(246,212,137,.14)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(246,212,137,.85)';
+  ctx.lineWidth = 1.6;
+  ctx.strokeRect(x, y, w, h);
+  ctx.setTransform(zoom * DPR, 0, 0, zoom * DPR, -camX * zoom * DPR + shakeX, -camY * zoom * DPR + shakeY);
+}
+
+/* --------------------------- 3) رجوع الجيش ----------------------------- */
+function armyAutoReturn() {
+  if (!G || !G.units.length) return;
+  var k = G.keep;
+  var inside = 0, outside = 0;
+  for (var i = 0; i < G.units.length; i++) {
+    var u = G.units[i];
+    var d = Math.sqrt(dist2(u.x, u.y, k.x + k.w / 2, k.y + k.h / 2));
+    if (d < 4.2) inside++; else outside++;
+  }
+  if (!outside) return;
+  orderReturnHome();
+  toast('المعركة خلصت — الجيش راجع للحصن');
+}
+
+function checkAutoReturn(dt) {
+  if (!G || !G.started || G.over) return;
+  if (G.waveActive || G.enemies.length) { arIdle = 0; return; }
+  arIdle += dt;
+  if (arIdle < 3.5) return;
+  arIdle = 0;
+  var k = G.keep;
+  var out = 0;
+  for (var i = 0; i < G.units.length; i++) {
+    var u = G.units[i];
+    if (Math.sqrt(dist2(u.x, u.y, k.x + k.w / 2, k.y + k.h / 2)) > 4.5) out++;
+  }
+  if (out > 0) armyAutoReturn();
+}
+var arIdle = 0;
+
+/* --------------------------- 4) الخريطة المصغرة ------------------------ */
+var mmCv = null, mmCtx = null, mmT = 0, mmBase = null, mmSize = 108;
+
+function mmBake() {
+  mmBase = document.createElement('canvas');
+  mmBase.width = MAP; mmBase.height = MAP;
+  var g = mmBase.getContext('2d');
+  for (var y = 0; y < MAP; y++) {
+    for (var x = 0; x < MAP; x++) {
+      var t = terrain[idx(x, y)];
+      g.fillStyle = t === T_WATER ? '#2a5f74' : t === T_SAND ? '#c2a670' : t === T_ROCK ? '#7a7266' : t === T_TREE ? '#33632c' : '#4b7a34';
+      g.fillRect(x, y, 1, 1);
+    }
+  }
+}
+
+function mmInit() {
+  mmCv = document.getElementById('minimap');
+  if (!mmCv) return;
+  mmCv.width = mmSize * 2; mmCv.height = mmSize * 2;
+  mmCtx = mmCv.getContext('2d');
+  mmCv.addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    e.stopPropagation();
+    var r = mmCv.getBoundingClientRect();
+    var tx = ((e.clientX - r.left) / r.width) * MAP;
+    var ty = ((e.clientY - r.top) / r.height) * MAP;
+    centerOn(clamp(tx, 0.5, MAP - 0.5), clamp(ty, 0.5, MAP - 0.5));
+  }, { passive: false });
+  mmBake();
+}
+
+function mmDraw(dt) {
+  if (!mmCtx) return;
+  mmT += dt;
+  if (mmT < 0.10) return;
+  mmT = 0;
+  var S = mmSize, k = S / MAP;
+  mmCtx.setTransform(2, 0, 0, 2, 0, 0);
+  mmCtx.clearRect(0, 0, S, S);
+  if (!mmBase) mmBake();
+  mmCtx.imageSmoothingEnabled = false;
+  mmCtx.drawImage(mmBase, 0, 0, MAP, MAP, 0, 0, S, S);
+  mmCtx.fillStyle = 'rgba(10,16,8,.18)';
+  mmCtx.fillRect(0, 0, S, S);
+  // المباني
+  for (var i = 0; i < G.buildings.length; i++) {
+    var b = G.buildings[i];
+    var role = BUILD[b.type].role;
+    mmCtx.fillStyle = role === 'keep' ? '#f6d489' : (role === 'tower' ? '#e3c98f' : '#cbb894');
+    mmCtx.fillRect(b.x * k, b.y * k, Math.max(1.6, b.w * k), Math.max(1.6, b.h * k));
+  }
+  // العساكر
+  mmCtx.fillStyle = '#7fe06a';
+  for (var u = 0; u < G.units.length; u++) {
+    var un = G.units[u];
+    mmCtx.fillRect(un.x * k - 1, un.y * k - 1, 2, 2);
+  }
+  // الأعداء
+  for (var e = 0; e < G.enemies.length; e++) {
+    var en = G.enemies[e];
+    var pulse = 0.6 + 0.4 * Math.sin(perfNow * 0.008 + e);
+    mmCtx.fillStyle = 'rgba(232,70,50,' + pulse.toFixed(2) + ')';
+    mmCtx.fillRect(en.x * k - 1.4, en.y * k - 1.4, 2.8, 2.8);
+  }
+  // الكاميرا
+  var v0 = pickTile(camX, camY);
+  var v1 = pickTile(camX + VW / zoom, camY + VH / zoom);
+  mmCtx.strokeStyle = 'rgba(255,255,255,.75)';
+  mmCtx.lineWidth = 1;
+  mmCtx.strokeRect(
+    clamp(v0.x, 0, MAP) * k, clamp(v0.y, 0, MAP) * k,
+    Math.max(3, (v1.x - v0.x) * k), Math.max(3, (v1.y - v0.y) * k)
+  );
+}
+
+/* ------------------------------ الربط ---------------------------------- */
+function bindGapUI() {
+  var rb = document.getElementById('btn-repair');
+  if (rb) rb.addEventListener('click', repairSelected);
+  mmInit();
+}
+/* ==========================================================================
    الحزمة البصرية — تدمير ونار وليل وصوت ومقدمة سينمائية
    ========================================================================== */
 
@@ -5088,6 +5320,7 @@ function syncSoundBtn() {
 
 function bindFxUI() {
   makeGlow();
+  bindGapUI();
   var wb = document.getElementById('wavebar');
   if (wb) wb.addEventListener('click', jumpToThreat);
   var btn = document.getElementById('btn-sound');

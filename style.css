@@ -478,3 +478,39 @@ body:not(.cine-on) #hud { opacity: 1; transition: opacity .8s ease; }
 /* التوست معلومة بس، ميمنعش اللمس */
 #toast { pointer-events: none; }
 #wavebar { cursor: pointer; }
+
+/* ---------- زرار الإصلاح والخريطة المصغرة ---------- */
+#btn-repair {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(176px + var(--safe-b));
+  display: flex; align-items: center; gap: 6px;
+  font: inherit; font-size: 12px; font-weight: 800;
+  color: #1c1305;
+  background: linear-gradient(180deg, #f6d489, #e3b24a);
+  border: 1px solid #7a5a1c;
+  border-radius: 999px;
+  padding: 7px 14px;
+  box-shadow: 0 4px 14px rgba(227, 178, 74, .4);
+  z-index: 45;
+  pointer-events: auto;
+}
+#btn-repair.hidden { display: none; }
+#btn-repair i.ico { width: 15px; height: 15px; }
+#btn-repair:active { transform: translateX(-50%) scale(.96); }
+
+#minimap {
+  position: fixed;
+  top: calc(104px + var(--safe-t));
+  left: 8px;
+  width: 88px;
+  height: 88px;
+  border-radius: 10px;
+  border: 1px solid rgba(226, 194, 132, .35);
+  background: rgba(10, 14, 8, .55);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, .4);
+  z-index: 35;
+  touch-action: none;
+  pointer-events: auto;
+}
