@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>صلاح الدين: صمود الحصن</title>
+<meta name="description" content="لعبة حصار وقتال: ابنِ حصنك مع صلاح الدين، واصمد أمام حملات الصليبيين.">
+<meta name="theme-color" content="#20160c">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<div id="hud">
+  <header id="topbar">
+    <span class="chip" id="chip-wood"><i class="ico" data-ico="wood"></i><b id="v-wood">0</b></span>
+    <span class="chip" id="chip-stone"><i class="ico" data-ico="stone"></i><b id="v-stone">0</b></span>
+    <span class="chip" id="chip-food"><i class="ico" data-ico="food"></i><b id="v-food">0</b></span>
+    <span class="chip" id="chip-gold"><i class="ico" data-ico="gold"></i><b id="v-gold">0</b></span>
+    <span class="chip" id="chip-pop"><i class="ico" data-ico="pop"></i><b id="v-pop">0</b></span>
+    <span class="chip" id="chip-happy"><i class="ico" data-ico="happy"></i><b id="v-happy">0</b></span>
+  </header>
+
+  <div id="wavebar">
+    <span id="wave-num">الموجة ١</span>
+    <span class="dot"></span>
+    <span id="wave-time">الهجوم القادم ٠٠:٠٠</span>
+  </div>
+
+  <div id="herobar" class="hidden">
+    <button id="btn-hero" aria-label="قدرة صلاح الدين">
+      <span id="hero-label">صيحة صلاح الدين</span>
+      <span id="hero-cool"></span>
+    </button>
+  </div>
+
+  <div id="dock">
+    <button class="dock-btn" id="btn-build"><i class="ico" data-ico="hammer"></i><span>بناء</span></button>
+    <button class="dock-btn" id="btn-army"><i class="ico" data-ico="sword"></i><span>جيش</span></button>
+    <button class="dock-btn" id="btn-speed"><i class="ico" data-ico="speed"></i><span id="speed-label">×١</span></button>
+    <button class="dock-btn" id="btn-home"><i class="ico" data-ico="castle"></i><span>الحصن</span></button>
+    <button class="dock-btn" id="btn-save"><i class="ico" data-ico="save"></i><span>حفظ</span></button>
+    <button class="dock-btn" id="btn-menu"><i class="ico" data-ico="menu"></i><span>قائمة</span></button>
+  </div>
+
+  <section id="panel" class="hidden" aria-live="polite">
+    <div class="panel-head">
+      <h2 id="panel-title">البناء</h2>
+      <button id="panel-close" aria-label="إغلاق">×</button>
+    </div>
+    <div class="cards" id="cards"></div>
+  </section>
+
+  <div id="placebar" class="hidden">
+    <span id="place-label">اختر مكان البناء</span>
+    <button id="place-cancel">إلغاء</button>
+  </div>
+
+  <div id="toast" class="hidden"></div>
+</div>
+
+<div id="start" class="overlay">
+  <div class="card">
+    <h1>صلاح الدين</h1>
+    <p class="sub">صمود الحصن</p>
+    <p class="txt">الصليبيون قادمون. ابنِ سورك وأبراجك، وشغّل الفلاحين والصنّاع، وجهّز جيشك، واصمد عشر موجات حتى ييأسوا.</p>
+    <button class="big" id="btn-start">ابدأ اللعب</button>
+    <button class="big ghost hidden" id="btn-continue">استمر من آخر حفظ</button>
+    <p class="hint">اسحب بإصبعك لتحريك الخريطة · المس للبناء · استخدم زر السرعة لتسريع الوقت</p>
+  </div>
+</div>
+
+<div id="pause" class="overlay hidden">
+  <div class="card">
+    <h2>اللعبة متوقفة</h2>
+    <button class="big" id="btn-resume">رجوع للحصن</button>
+    <button class="big ghost" id="btn-save2">حفظ اللعبة</button>
+    <button class="big ghost" id="btn-restart">ابدأ من جديد</button>
+  </div>
+</div>
+
+<div id="end" class="overlay hidden">
+  <div class="card">
+    <h2 id="end-title">انتهت المعركة</h2>
+    <p class="txt" id="end-text"></p>
+    <button class="big" id="btn-again">العب مرة تانية</button>
+  </div>
+</div>
+
+<script src="game.js"></script>
+</body>
+</html>
