@@ -474,3 +474,7 @@ body:not(.cine-on) #hud { opacity: 1; transition: opacity .8s ease; }
   .cine-box h1 { font-size: 32px; }
   .cine-box p { font-size: 16px; }
 }
+
+/* التوست معلومة بس، ميمنعش اللمس */
+#toast { pointer-events: none; }
+#wavebar { cursor: pointer; }

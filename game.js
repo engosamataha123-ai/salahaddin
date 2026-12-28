@@ -1387,7 +1387,9 @@ function updateWaves(dt) {
     G.waveActive = false;
     if (G.wave >= MAX_WAVES) { endGame(true); return; }
     G.waveTimer = Math.max(30, 80 - G.wave * 4);
-    toast('صدّيت الموجة ' + ar(G.wave) + '! خد نفسك وجهّز نفسك');
+    var rw = 30 + G.wave * 14, rg = 45 + G.wave * 18;
+    G.res.wood += rw; G.res.gold += rg; G.res.food += 25;
+    toast('صدّيت الموجة ' + ar(G.wave) + '! +' + ar(rw) + ' خشب +' + ar(rg) + ' دهب');
   }
   if (!G.waveActive) {
     G.waveTimer -= dt;
@@ -1887,6 +1889,7 @@ function render(dt) {
   drawOrders(dt);
   drawPlacement();
   drawMarkers();
+  drawThreatIndicator();
 }
 
 /* خط الأمر ومؤشر الهدف */
@@ -4533,6 +4536,9 @@ function killBuilding(b) {
   addRubble(b);
   shake(big ? 9 : 5);
   SND.crumble();
+  if (b.type === 'wall' || b.type === 'gate') toast('السور اتكسر! العدو هيدخل من هنا');
+  else if (b.type === 'tower') toast('برج وقع!');
+  else if (b !== G.keep) toast(BUILD[b.type].name + ' اتهدّ');
   removeBuilding(b);
   if (G.selected === b) G.selected = null;
 }
@@ -5005,6 +5011,67 @@ function introUpdate(dt) {
   if (p >= 1) introEnd();
 }
 
+
+/* مؤشر الخطر: سهم على حرف الشاشة ناحية أقرب عدو */
+function drawThreatIndicator() {
+  if (!G || !G.enemies || !G.enemies.length || !G.started || G.over) return;
+  var cxw = camX + VW / zoom / 2, cyw = camY + VH / zoom / 2;
+  var best = null, bd = 1e18;
+  for (var i = 0; i < G.enemies.length; i++) {
+    var e = G.enemies[i];
+    var d = dist2(e.x, e.y, cxw, cyw);
+    if (d < bd) { bd = d; best = e; }
+  }
+  if (!best) return;
+  var sx = (isoX(best.x, best.y) - camX) * zoom;
+  var sy = (isoY(best.x, best.y) - camY) * zoom;
+  if (sx > 16 && sx < VW - 16 && sy > 96 && sy < VH - 100) return;
+
+  var ang = Math.atan2(sy - VH / 2, sx - VW / 2);
+  var rx = VW * 0.40, ry = VH * 0.34;
+  var px = clamp(VW / 2 + Math.cos(ang) * rx, 34, VW - 34);
+  var py = clamp(VH / 2 + Math.sin(ang) * ry, 116, VH - 120);
+
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  var pulse = 0.72 + 0.28 * Math.sin(perfNow * 0.007);
+  ctx.globalAlpha = 0.9;
+  ctx.fillStyle = 'rgba(24,12,6,.72)';
+  ctx.beginPath(); ctx.arc(px, py, 19, 0, 6.283); ctx.fill();
+  ctx.strokeStyle = 'rgba(226,90,60,' + pulse.toFixed(2) + ')';
+  ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(px, py, 19, 0, 6.283); ctx.stroke();
+  ctx.save();
+  ctx.translate(px, py);
+  ctx.rotate(ang);
+  ctx.fillStyle = 'rgba(236,110,80,' + pulse.toFixed(2) + ')';
+  ctx.beginPath();
+  ctx.moveTo(13, 0); ctx.lineTo(-6, -8); ctx.lineTo(-2, 0); ctx.lineTo(-6, 8);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = '#f0d9b0';
+  ctx.font = '700 10px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText(G.enemies.length > 1 ? String(G.enemies.length) : '', px, py + 34);
+  ctx.globalAlpha = 1;
+  ctx.setTransform(zoom * DPR, 0, 0, zoom * DPR, -camX * zoom * DPR + shakeX, -camY * zoom * DPR + shakeY);
+}
+
+function jumpToThreat() {
+  if (!G || !G.enemies || !G.enemies.length) {
+    centerOn(G.keep.x + G.keep.w / 2, G.keep.y + G.keep.h / 2);
+    toast('مفيش هجوم دلوقتي');
+    return;
+  }
+  var best = null, bd = 1e18;
+  for (var i = 0; i < G.enemies.length; i++) {
+    var e = G.enemies[i];
+    var d = dist2(e.x, e.y, G.keep.x + 1.5, G.keep.y + 1.5);
+    if (d < bd) { bd = d; best = e; }
+  }
+  centerOn(best.x, best.y);
+  toast('الهجوم هنا');
+}
+
 /* ---------------------------- 12) ربط الواجهة --------------------------- */
 function syncSoundBtn() {
   var btn = document.getElementById('btn-sound');
@@ -5021,6 +5088,8 @@ function syncSoundBtn() {
 
 function bindFxUI() {
   makeGlow();
+  var wb = document.getElementById('wavebar');
+  if (wb) wb.addEventListener('click', jumpToThreat);
   var btn = document.getElementById('btn-sound');
   if (btn) btn.addEventListener('click', function () {
     SND.unlock();
