@@ -242,6 +242,44 @@ i.ico canvas { width: 100%; height: 100%; display: block; }
   background: var(--gold); border-radius: 5px; padding: 1px 4px;
 }
 
+/* ---------- selection bar ---------- */
+#selbar {
+  position: fixed;
+  right: 8px; left: 8px;
+  bottom: calc(74px + var(--safe-b));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: var(--panel);
+  border: 1px solid var(--gold);
+  border-radius: 12px;
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--gold-2);
+  pointer-events: auto;
+  box-shadow: var(--shadow);
+}
+#selbar.hidden { display: none; }
+#hud.sel-on #herobar { bottom: calc(128px + var(--safe-b)); }
+#hud.sel-on #toast { bottom: calc(190px + var(--safe-b)); }
+#sel-label { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+.sel-btns { flex: 0 0 auto; display: flex; gap: 5px; }
+.sel-btns button {
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 800;
+  color: #2a1c08;
+  background: linear-gradient(180deg, var(--gold-2), var(--gold));
+  border: 1px solid #7a5a1c;
+  border-radius: 8px;
+  padding: 6px 9px;
+  white-space: nowrap;
+}
+.sel-btns button:active { transform: scale(.96); }
+#sel-clear { background: rgba(255,255,255,.10); color: var(--sand); border-color: var(--line); }
+
 /* ---------- placement bar ---------- */
 #placebar {
   position: fixed;
@@ -362,6 +400,8 @@ button.big.hidden { display: none; }
   .dock-btn i.ico { width: 17px; height: 17px; }
   #panel { bottom: calc(56px + var(--safe-b)); }
   #placebar { bottom: calc(56px + var(--safe-b)); padding: 6px 10px; font-size: 12px; }
+  #selbar { bottom: calc(56px + var(--safe-b)); padding: 5px 8px; font-size: 11.5px; }
+  .sel-btns button { font-size: 11px; padding: 5px 8px; }
   #herobar { bottom: calc(60px + var(--safe-b)); }
   .bcard { flex-basis: 76px; width: 76px; }
   .bcard canvas { height: 34px; }

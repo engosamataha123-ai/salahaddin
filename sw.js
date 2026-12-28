@@ -1,5 +1,5 @@
 /* Service worker: cache-first for the shell so the game opens offline. */
-var CACHE = 'salahaddin-v1';
+var CACHE = 'salahaddin-v2';
 var FILES = [
   './',
   './index.html',
