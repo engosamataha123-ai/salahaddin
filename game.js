@@ -194,7 +194,9 @@ var ENEMY_DEF = {
   foot:   { name: 'مشاة',          hp: 95,  dmg: 9,  range: 1.1,  speed: 1.25, cd: 1.2 },
   cross:  { name: 'نشّابون',       hp: 62,  dmg: 8,  range: 4.6,  speed: 1.15, cd: 1.7, proj: 1 },
   knight: { name: 'فرسان الصليب',  hp: 280, dmg: 20, range: 1.2,  speed: 1.95, cd: 1.1 },
-  ram:    { name: 'كبش الحصار',    hp: 430, dmg: 34, range: 1.45, speed: 0.85, cd: 2.4, siege: 1 }
+  ram:    { name: 'كبش الحصار',    hp: 430, dmg: 34, range: 1.45, speed: 0.85, cd: 2.4, siege: 1 },
+  catapult: { name: 'منجنيق',     hp: 560, dmg: 58,  range: 6.8,  speed: 0.55, cd: 5.4, siege: 1, stone: 1 },
+  treb:   { name: 'تريبيشيه',      hp: 780, dmg: 105, range: 8.6,  speed: 0.42, cd: 8.2, siege: 1, stone: 1 }
 };
 
 /* ------------------------------ رسم المباني ---------------------------- */
@@ -443,7 +445,8 @@ function newGame() {
     wave: 0, waveTimer: 100, waveActive: false, spawnQueue: [], spawnTimer: 0,
     nextId: 1, hero: null, heroCool: 0,
     over: false, won: false, started: false, speed: 1, fx: [],
-    growth: 0, selected: null, rally: null, sel: [], orderFx: null
+    growth: 0, selected: null, rally: null, sel: [], orderFx: null,
+    clock: 26, rubble: []
   };
   var kx = (MAP / 2 | 0) - 1, ky = (MAP / 2 | 0) - 1;
   G.keep = addBuilding('keep', kx, ky, true);
@@ -490,7 +493,7 @@ function addBuilding(type, x, y, free) {
     id: G.nextId++, type: type, x: x, y: y, w: d.w, h: d.h,
     hp: d.hp, maxHp: d.hp, prod: 0, warn: 0,
     fireT: Math.random() * 0.8, target: null, worker: null,
-    burn: 0, built: 0
+    burn: 0, built: 0, onFire: false, fireAcc: 0, fireLife: 0
   };
   for (var j = 0; j < d.h; j++) {
     for (var i = 0; i < d.w; i++) {
@@ -501,6 +504,7 @@ function addBuilding(type, x, y, free) {
     }
   }
   G.buildings.push(b);
+  if (!free && typeof SND !== 'undefined' && SND) SND.build();
   if (!free && d.role === 'wood') attachWorker(b);
   if (!free && d.role === 'stone') attachWorker(b);
   if (!free && d.role === 'food') attachWorker(b);
@@ -700,7 +704,7 @@ function spawnEnemy(kind, x, y, hpMul) {
     x: x, y: y, hp: hp, maxHp: hp,
     state: 'march', path: null, pathI: 0, repath: 0,
     target: null, cd: Math.random() * 0.6, anim: 0, dir: -1,
-    phase: Math.random() * 6.28, hurt: 0, stuck: 0
+    phase: Math.random() * 6.28, hurt: 0, stuck: 0, arm: 0
   };
   G.enemies.push(e);
   return e;
@@ -891,19 +895,18 @@ function rectDist(b, x, y) {
 function hurtBuilding(b, dmg, fromX, fromY) {
   b.hp -= dmg;
   b.burn = 0.35;
-  if (b.hp <= 0) {
-    burst(b.x + b.w / 2, b.y + b.h / 2, 16, '#b7a68a');
-    burst(b.x + b.w / 2, b.y + b.h / 2, 8, '#e07a3a');
-    removeBuilding(b);
-    if (G.selected === b) G.selected = null;
-  }
+  fxDust(b.x + b.w / 2, b.y + b.h / 2, 2, 4);
+  if (b.hp <= 0) killBuilding(b);
 }
 
 function hurtUnit(u, dmg) {
   u.hp -= dmg;
   u.hurt = 0.22;
   if (u.hp <= 0) {
-    burst(u.x, u.y, 10, u.side === 'd' ? '#8fd06f' : '#e6dccb');
+    fxCorpse(u);
+    fxBlood(u.x, u.y);
+    burst(u.x, u.y, 6, u.side === 'd' ? '#8fd06f' : '#e6dccb');
+    SND.hit();
     if (u.side === 'd') {
       var i = G.units.indexOf(u);
       if (i >= 0) G.units.splice(i, 1);
@@ -924,6 +927,8 @@ function fireProjectile(from, to, dmg, side, kind) {
     targetU: to.unit || null, targetB: to.building || null,
     h: 0
   });
+  if (kind === 'stone') SND.launch();
+  else SND.arrow();
 }
 
 function updateProjectiles(dt) {
@@ -939,7 +944,16 @@ function updateProjectiles(dt) {
         var alive = (p.side === 'd') ? G.enemies.indexOf(p.targetU) >= 0 : G.units.indexOf(p.targetU) >= 0;
         if (alive) hurtUnit(p.targetU, p.dmg);
       }
-      burst(p.tx, p.ty, 3, '#e8dcc0');
+      if (p.kind === 'stone') {
+        fxDebris(p.tx, p.ty, 9);
+        fxDust(p.tx, p.ty, 8, 7);
+        fxSpark(p.tx, p.ty, 10, 8);
+        shake(6);
+        SND.stone();
+      } else {
+        fxSpark(p.tx, p.ty, 7, 3);
+        SND.hit();
+      }
       ps.splice(i, 1);
     }
   }
@@ -991,6 +1005,10 @@ function updateEnemies(dt) {
       var near = nearestDefender(e, 2.6);
       if (near) e.target = { kind: 'u', obj: near };
     }
+    if (e.def.stone) {
+      var sb = nearestBuildingTo(e.x, e.y, e.def.range * 0.94);
+      if (sb) e.target = { kind: 'b', obj: sb };
+    }
 
     var tgt = e.target;
     if (tgt && tgt.kind === 'u') {
@@ -1019,8 +1037,15 @@ function updateEnemies(dt) {
         if (e.cd <= 0) {
           e.cd = e.def.cd;
           e.anim = 0.3;
-          if (e.def.proj) fireProjectile(e, { x: b.x + b.w / 2, y: b.y + b.h / 2, building: b }, e.def.dmg, 'e', 'bolt');
-          else hurtBuilding(b, e.def.dmg);
+          if (e.def.stone) {
+            e.arm = 1;
+            fireProjectile(e, { x: b.x + b.w / 2, y: b.y + b.h / 2, building: b }, e.def.dmg, 'e', 'stone');
+          } else if (e.def.proj) {
+            fireProjectile(e, { x: b.x + b.w / 2, y: b.y + b.h / 2, building: b }, e.def.dmg, 'e', 'bolt');
+          } else {
+            hurtBuilding(b, e.def.dmg);
+            SND.hit();
+          }
         }
       } else {
         var px = clamp(e.x, b.x, b.x + b.w), py = clamp(e.y, b.y, b.y + b.h);
@@ -1294,10 +1319,14 @@ function waveComposition(w) {
   var cross = w >= 2 ? 1 + Math.floor(w * 0.7) : 0;
   var knight = w >= 3 ? Math.floor((w - 1) / 2) : 0;
   var ram = w >= 5 ? Math.floor((w - 3) / 2) : 0;
+  var cat = w >= 3 ? 1 + Math.floor((w - 3) / 2) : 0;
+  var treb = w >= 7 ? 1 : 0;
   for (var i = 0; i < foot; i++) list.push('foot');
   for (var j = 0; j < cross; j++) list.push('cross');
   for (var k = 0; k < knight; k++) list.push('knight');
   for (var m = 0; m < ram; m++) list.push('ram');
+  for (var c1 = 0; c1 < cat; c1++) list.push('catapult');
+  for (var t1 = 0; t1 < treb; t1++) list.push('treb');
   return list;
 }
 
@@ -1338,7 +1367,10 @@ function startWave() {
   }
   G.spawnTimer = 0;
   G.waveTimer = 0;
-  toast('الموجة ' + ar(G.wave) + ' وصلت!');
+  var siege = false;
+  for (var q = 0; q < list.length; q++) if (list[q] === 'catapult' || list[q] === 'treb') siege = true;
+  SND.horn();
+  toast(siege ? ('الموجة ' + ar(G.wave) + ' ومعاها منجنيق على السور!') : ('الموجة ' + ar(G.wave) + ' وصلت!'));
 }
 
 function updateWaves(dt) {
@@ -1554,6 +1586,7 @@ function drawBuilding(b) {
     ctx.fillStyle = ratio > 0.5 ? '#6fbf5a' : (ratio > 0.25 ? '#e3b24a' : '#d2553f');
     ctx.fillRect(bx - w / 2, by, w * ratio, 3);
   }
+  if (ratio < 0.82) drawCracks(b, sx, sy);
   if (ratio < 0.4) {
     var t = (perfNow * 0.006 + b.id) % 1;
     var fx = isoX(b.x + b.w * (0.3 + 0.4 * t), b.y + b.h * 0.5);
@@ -1593,7 +1626,9 @@ function drawUnit(u) {
   var trim = isE ? '#a8322a' : '#1f4d2a';
   var skin = '#c9976a';
 
-  if (u.kind === 'horse') {
+  if (u.kind === 'catapult' || u.kind === 'treb') {
+    drawSiegeEngine(u, sx, sy, y, isE);
+  } else if (u.kind === 'horse') {
     // فرس
     ctx.fillStyle = isE ? '#c9c1b4' : '#5b4028';
     ctx.beginPath(); ctx.ellipse(sx, y - 10, 13, 7, 0, 0, 6.283); ctx.fill();
@@ -1694,6 +1729,7 @@ function drawUnit(u) {
 }
 
 function drawProjectile(p) {
+  if (p.kind === 'stone') { drawStone(p); return; }
   var k = clamp(p.t / p.dur, 0, 1);
   var x = lerp(p.sx, p.tx, k), y = lerp(p.sy, p.ty, k);
   var arc = Math.sin(k * Math.PI) * (0.9 + Math.sqrt(dist2(p.sx, p.sy, p.tx, p.ty)) * 0.16);
@@ -1756,11 +1792,12 @@ function render(dt) {
   ctx.fillRect(0, 0, cv.width, cv.height);
 
   var s = zoom * DPR;
-  ctx.setTransform(s, 0, 0, s, -camX * s, -camY * s);
+  applyWorldTransform();
   view.x0 = camX; view.y0 = camY;
   view.x1 = camX + VW / zoom; view.y1 = camY + VH / zoom;
 
   ctx.drawImage(terrainCv, 0, 0);
+  fxDrawGround();
 
   rN = 0;
   var i, o, sx, sy;
@@ -1821,6 +1858,9 @@ function render(dt) {
   }
 
   for (i = 0; i < G.projectiles.length; i++) drawProjectile(G.projectiles[i]);
+  fxDrawCorpses();
+  fxDrawNight();
+  fxDrawParticles();
 
   if (G.fx && G.fx.length) {
     for (i = G.fx.length - 1; i >= 0; i--) {
@@ -2179,6 +2219,25 @@ function drawGlyph(g, kind, s) {
   var u = s / 16;
   g.clearRect(0, 0, s, s);
   g.lineCap = 'round';
+  if (kind === 'sound' || kind === 'mute') {
+    g.fillStyle = '#e8d3a9';
+    g.beginPath();
+    g.moveTo(2 * u, 6.5 * u); g.lineTo(5 * u, 6.5 * u); g.lineTo(8.5 * u, 3.2 * u);
+    g.lineTo(8.5 * u, 12.8 * u); g.lineTo(5 * u, 9.5 * u); g.lineTo(2 * u, 9.5 * u);
+    g.closePath(); g.fill();
+    if (kind === 'sound') {
+      g.strokeStyle = '#e8d3a9'; g.lineWidth = 1.5 * u;
+      g.beginPath(); g.arc(8.5 * u, 8 * u, 3 * u, -0.9, 0.9); g.stroke();
+      g.beginPath(); g.arc(8.5 * u, 8 * u, 5.6 * u, -0.9, 0.9); g.stroke();
+    } else {
+      g.strokeStyle = '#d2553f'; g.lineWidth = 1.8 * u;
+      g.beginPath();
+      g.moveTo(11 * u, 5 * u); g.lineTo(15 * u, 11 * u);
+      g.moveTo(15 * u, 5 * u); g.lineTo(11 * u, 11 * u);
+      g.stroke();
+    }
+    return;
+  }
   if (kind === 'wood') {
     g.fillStyle = '#8a5f36';
     g.save(); g.translate(s / 2, s / 2); g.rotate(-0.5);
@@ -2668,6 +2727,8 @@ var autoSaveT = 0;
 
 function step(dt) {
   G.t += dt;
+  G.clock = (G.clock || 0) + dt;
+  updateFires(dt);
   pathBudget = 3;
   pathBudgetA = 3;
   if (G.heroCool > 0) G.heroCool = Math.max(0, G.heroCool - dt);
@@ -2680,7 +2741,7 @@ function step(dt) {
   updateWaves(dt);
 }
 
-function frame(t) {
+function frameBody(t) {
   if (!lastT) lastT = t;
   var dt = (t - lastT) / 1000;
   lastT = t;
@@ -2699,11 +2760,21 @@ function frame(t) {
     if (autoSaveT > 20) { autoSaveT = 0; saveGame(true); }
   }
 
+  fxUpdate(dt * ((G && G.started && !paused && !G.over) ? (G.speed || 1) : 1));
+  if (INTRO.on) introUpdate(dt);
+
   render(dt);
 
   hudT += dt;
   if (hudT > 0.12) { hudT = 0; updateHUD(); }
+}
 
+function frame(t) {
+  try {
+    frameBody(t);
+  } catch (err) {
+    window.__sgErr = (err && (err.stack || err.message)) || String(err);
+  }
   requestAnimationFrame(frame);
 }
 
@@ -2860,11 +2931,800 @@ window.SG = {
     });
   }
 };
+/* ==========================================================================
+   الحزمة البصرية — تدمير ونار وليل وصوت ومقدمة سينمائية
+   ========================================================================== */
+
+/* ------------------------------- 1) جزيئات ------------------------------- */
+var P_MAX = 540;
+var PCOL = ['#ffb347', '#5d5951', '#ffe9a8', '#c2b18f', '#d6c9ab', '#8e2f24', '#ff7a2a', '#ffffff'];
+var POOL = new Array(P_MAX);
+var pRing = 0;
+for (var _pi = 0; _pi < P_MAX; _pi++) {
+  POOL[_pi] = { on: false, k: 0, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, t: 0, life: 1, sz: 2, rot: 0, vr: 0, b: 0 };
+}
+function pNew(k, x, y, z) {
+  var p = POOL[pRing];
+  pRing = (pRing + 1) % P_MAX;
+  p.on = true; p.k = k; p.x = x; p.y = y; p.z = z;
+  p.vx = 0; p.vy = 0; p.vz = 0; p.t = 0; p.life = 1; p.sz = 2;
+  p.rot = Math.random() * 6.283; p.vr = (Math.random() - 0.5) * 8; p.b = 0;
+  return p;
+}
+
+function fxFlame(x, y, z, sz) {
+  var p = pNew(0, x + (Math.random() - 0.5) * 0.3, y + (Math.random() - 0.5) * 0.3, z);
+  p.vz = 30 + Math.random() * 38;
+  p.vx = (Math.random() - 0.5) * 0.3; p.vy = (Math.random() - 0.5) * 0.3;
+  p.life = 0.40 + Math.random() * 0.32;
+  p.sz = (sz || 5) * (0.65 + Math.random() * 0.75);
+}
+function fxSmoke(x, y, z, sz) {
+  var p = pNew(1, x + (Math.random() - 0.5) * 0.5, y + (Math.random() - 0.5) * 0.5, z);
+  p.vz = 16 + Math.random() * 20;
+  p.vx = (Math.random() - 0.5) * 0.35; p.vy = (Math.random() - 0.5) * 0.35;
+  p.life = 1.5 + Math.random() * 1.4;
+  p.sz = (sz || 6) * (0.7 + Math.random() * 0.8);
+}
+function fxSpark(x, y, z, n) {
+  for (var i = 0; i < n; i++) {
+    var p = pNew(2, x, y, z);
+    p.vz = 40 + Math.random() * 90;
+    p.vx = (Math.random() - 0.5) * 1.6; p.vy = (Math.random() - 0.5) * 1.6;
+    p.life = 0.32 + Math.random() * 0.4;
+    p.sz = 1.6 + Math.random() * 1.8;
+  }
+}
+function fxDebris(x, y, n) {
+  for (var i = 0; i < n; i++) {
+    var p = pNew(3, x + (Math.random() - 0.5) * 1.2, y + (Math.random() - 0.5) * 1.2, 10 + Math.random() * 30);
+    p.vz = 45 + Math.random() * 110;
+    p.vx = (Math.random() - 0.5) * 2.2; p.vy = (Math.random() - 0.5) * 2.2;
+    p.life = 1.0 + Math.random() * 0.9;
+    p.sz = 3.5 + Math.random() * 5.5;
+    p.b = 1;
+  }
+}
+function fxDust(x, y, n, sz) {
+  for (var i = 0; i < n; i++) {
+    var p = pNew(4, x + (Math.random() - 0.5) * 0.9, y + (Math.random() - 0.5) * 0.9, 2 + Math.random() * 8);
+    p.vz = 6 + Math.random() * 16;
+    p.vx = (Math.random() - 0.5) * 1.4; p.vy = (Math.random() - 0.5) * 1.4;
+    p.life = 0.7 + Math.random() * 0.7;
+    p.sz = (sz || 5) * (0.7 + Math.random() * 0.9);
+  }
+}
+function fxBlood(x, y) {
+  for (var i = 0; i < 4; i++) {
+    var p = pNew(5, x, y, 6 + Math.random() * 8);
+    p.vz = 20 + Math.random() * 40;
+    p.vx = (Math.random() - 0.5) * 1.1; p.vy = (Math.random() - 0.5) * 1.1;
+    p.life = 0.45 + Math.random() * 0.3;
+    p.sz = 1.6 + Math.random() * 1.6;
+  }
+}
+function fxEmber(x, y, z) {
+  var p = pNew(6, x, y, z);
+  p.vz = 26 + Math.random() * 40;
+  p.vx = (Math.random() - 0.5) * 0.5; p.vy = (Math.random() - 0.5) * 0.5;
+  p.life = 1.1 + Math.random() * 1.1;
+  p.sz = 1.4 + Math.random() * 1.4;
+}
+
+/* ---------------------------- 2) أجساد الوحدات -------------------------- */
+var C_MAX = 34;
+var CORP = new Array(C_MAX);
+var cRing = 0;
+for (var _ci = 0; _ci < C_MAX; _ci++) CORP[_ci] = { on: false, x: 0, y: 0, dir: 1, side: 'd', kind: 'spear', t: 0, life: 0.9 };
+function fxCorpse(u) {
+  var c = CORP[cRing]; cRing = (cRing + 1) % C_MAX;
+  c.on = true; c.x = u.x; c.y = u.y; c.dir = u.dir || 1;
+  c.side = u.side; c.kind = u.kind; c.t = 0; c.life = 1.1;
+}
+
+/* -------------------------------- 3) حطام -------------------------------- */
+function addRubble(b) {
+  if (!G.rubble) G.rubble = [];
+  if (G.rubble.length > 55) G.rubble.shift();
+  G.rubble.push({ x: b.x, y: b.y, w: b.w, h: b.h, t: 0, life: 30, seed: (b.id * 2654435761) >>> 0 });
+}
+
+/* ------------------------------ 4) اهتزاز الشاشة ------------------------ */
+var shakeAmp = 0, shakeX = 0, shakeY = 0;
+function shake(a) { if (a > shakeAmp) shakeAmp = Math.min(a, 15); }
+function updateShake(dt) {
+  shakeAmp *= Math.pow(0.03, dt);
+  if (shakeAmp < 0.06) { shakeAmp = 0; shakeX = 0; shakeY = 0; return; }
+  shakeX = (Math.random() - 0.5) * shakeAmp * 2;
+  shakeY = (Math.random() - 0.5) * shakeAmp * 2;
+}
+
+/* ------------------------------ 5) الصوت -------------------------------- */
+var SND = (function () {
+  var ac = null, master = null, nb = null, muted = false, ambOn = false, lastT = {};
+  function boot() {
+    if (ac) return ac;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try { ac = new AC(); } catch (e) { ac = null; return null; }
+    master = ac.createGain();
+    master.gain.value = 0.55;
+    master.connect(ac.destination);
+    var n = Math.floor(ac.sampleRate * 1.2);
+    nb = ac.createBuffer(1, n, ac.sampleRate);
+    var d = nb.getChannelData(0);
+    for (var i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+    return ac;
+  }
+  function ready() { return ac && ac.state === 'running' && !muted; }
+  function gate(k, ms) {
+    var t = performance.now();
+    if (lastT[k] && t - lastT[k] < ms) return false;
+    lastT[k] = t; return true;
+  }
+  function noise(dur, type, f0, f1, q, gain, delay) {
+    if (!ready()) return;
+    var t0 = ac.currentTime + (delay || 0);
+    var s = ac.createBufferSource(); s.buffer = nb;
+    s.playbackRate.value = 0.8 + Math.random() * 0.5;
+    var f = ac.createBiquadFilter();
+    f.type = type || 'bandpass'; f.Q.value = q || 1;
+    f.frequency.setValueAtTime(f0, t0);
+    if (f1) f.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t0 + dur);
+    var g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + Math.min(0.02, dur * 0.25));
+    g.gain.exponentialRampToValueAtTime(0.0006, t0 + dur);
+    s.connect(f); f.connect(g); g.connect(master);
+    s.start(t0); s.stop(t0 + dur + 0.03);
+  }
+  function tone(f0, f1, dur, type, gain, delay) {
+    if (!ready()) return;
+    var t0 = ac.currentTime + (delay || 0);
+    var o = ac.createOscillator();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(f0, t0);
+    if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t0 + dur);
+    var g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, t0);
+    g.gain.linearRampToValueAtTime(gain, t0 + 0.015);
+    g.gain.exponentialRampToValueAtTime(0.0005, t0 + dur);
+    o.connect(g); g.connect(master);
+    o.start(t0); o.stop(t0 + dur + 0.03);
+  }
+  function ambient() {
+    if (!ac || ambOn || muted) return;
+    ambOn = true;
+    var s = ac.createBufferSource(); s.buffer = nb; s.loop = true;
+    var f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 320; f.Q.value = 0.6;
+    var g = ac.createGain(); g.gain.value = 0.035;
+    var lfo = ac.createOscillator(); lfo.type = 'sine'; lfo.frequency.value = 0.07;
+    var lg = ac.createGain(); lg.gain.value = 0.018;
+    lfo.connect(lg); lg.connect(g.gain);
+    s.connect(f); f.connect(g); g.connect(master);
+    s.start(); lfo.start();
+  }
+  return {
+    unlock: function () {
+      if (!boot()) return;
+      if (ac.state === 'suspended') { try { ac.resume(); } catch (e) {} }
+      ambient();
+    },
+    isMuted: function () { return muted; },
+    toggle: function () {
+      muted = !muted;
+      if (muted) { if (master) master.gain.value = 0; }
+      else { if (!ac) boot(); if (ac && ac.state === 'suspended') ac.resume(); if (master) master.gain.value = 0.55; ambient(); }
+      return muted;
+    },
+    arrow: function () { if (gate('ar', 45)) noise(0.10, 'highpass', 2800, 1500, 0.7, 0.045); },
+    hit: function () { if (gate('hi', 55)) { noise(0.07, 'bandpass', 900, 420, 1.2, 0.06); tone(150, 90, 0.08, 'triangle', 0.03); } },
+    stone: function () { if (gate('st', 60)) noise(0.30, 'lowpass', 700, 140, 0.8, 0.22); tone(110, 45, 0.28, 'sine', 0.13); },
+    crumble: function () { if (gate('cr', 140)) { noise(1.0, 'lowpass', 620, 70, 0.6, 0.30); tone(70, 32, 0.7, 'sine', 0.10); } },
+    launch: function () { if (gate('la', 90)) { tone(220, 90, 0.16, 'sawtooth', 0.05); noise(0.16, 'bandpass', 500, 220, 1.4, 0.08); } },
+    build: function () { if (gate('bu', 90)) { tone(190, 120, 0.13, 'square', 0.05); noise(0.12, 'bandpass', 700, 320, 1.4, 0.09); } },
+    ignite: function () { if (gate('ig', 240)) noise(0.55, 'bandpass', 480, 900, 0.8, 0.075); },
+    crackle: function () { if (gate('ck', 320)) noise(0.06, 'bandpass', 1400, 900, 2.0, 0.03); },
+    horn: function () {
+      if (!ready()) return;
+      tone(174, 174, 0.55, 'sawtooth', 0.045);
+      tone(261, 261, 0.55, 'sawtooth', 0.03, 0.02);
+      tone(130, 130, 0.75, 'sine', 0.06, 0.05);
+    },
+    sword: function () { if (gate('sw', 70)) noise(0.09, 'bandpass', 2100, 900, 2.4, 0.05); },
+    state: function () { return { ctx: ac ? ac.state : 'none', muted: muted, ambient: ambOn }; }
+  };
+})();
+
+/* ------------------------- 6) تدمير المباني والنار ---------------------- */
+function igniteBuilding(b, silent) {
+  if (!b || b.onFire) return;
+  b.onFire = true; b.fireAcc = 0; b.fireLife = 0;
+  var cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  fxFlame(cx, cy, 10, 7); fxFlame(cx, cy, 16, 6);
+  if (!silent) SND.ignite();
+}
+
+function killBuilding(b) {
+  if (!b || G.buildings.indexOf(b) < 0) return;
+  var cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+  var big = b.w * b.h >= 4;
+  fxDebris(cx, cy, big ? 16 : 10);
+  fxDust(cx, cy, big ? 16 : 11, big ? 10 : 8);
+  fxSpark(cx, cy, 14, big ? 10 : 6);
+  for (var s1 = 0; s1 < 6; s1++) fxSmoke(cx + (Math.random() - 0.5) * b.w, cy + (Math.random() - 0.5) * b.h, 2 + Math.random() * 10, 11);
+  for (var i = 0; i < (big ? 6 : 3); i++) fxFlame(cx + (Math.random() - 0.5) * b.w, cy + (Math.random() - 0.5) * b.h, 4 + Math.random() * 18, 7);
+  addRubble(b);
+  shake(big ? 9 : 5);
+  SND.crumble();
+  removeBuilding(b);
+  if (G.selected === b) G.selected = null;
+}
+
+function updateFires(dt) {
+  if (!G || !G.buildings) return;
+  var bs = G.buildings, spreadT = 0;
+  for (var i = 0; i < bs.length; i++) {
+    var b = bs[i];
+    if (!b.onFire) {
+      if (b.hp > 0 && b.hp / b.maxHp < 0.5 && Math.random() < dt * 0.55) igniteBuilding(b, false);
+      continue;
+    }
+    b.fireLife += dt;
+    b.hp -= dt * 1.7;                       // النار بتاكل المبنى
+    if (b.hp <= 0) { killBuilding(b); continue; }
+
+    var cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    var sx = isoX(cx, cy), sy = isoY(cx, cy);
+    if (!visible(sx, sy, 140)) continue;
+
+    b.fireAcc += dt;
+    if (b.fireAcc > 0.05) {
+      b.fireAcc = 0;
+      var hgt = BUILD[b.type].hgt;
+      var ox = (Math.random() - 0.5) * b.w * 0.7, oy = (Math.random() - 0.5) * b.h * 0.7;
+      fxFlame(b.x + b.w / 2 + ox, b.y + b.h / 2 + oy, 4 + Math.random() * hgt * 0.45, 11);
+      fxFlame(b.x + b.w / 2 - ox * 0.6, b.y + b.h / 2 - oy * 0.6, 8 + Math.random() * hgt * 0.5, 8);
+      fxSmoke(b.x + b.w / 2 + ox, b.y + b.h / 2 + oy, hgt * 0.45, 9);
+      if (Math.random() < 0.4) fxEmber(b.x + b.w / 2 + ox, b.y + b.h / 2 + oy, hgt * 0.4);
+      if (Math.random() < 0.08) SND.crackle();
+    }
+    spreadT += dt;
+    if (spreadT > 1.2) {
+      spreadT = 0;
+      for (var j = 0; j < bs.length; j++) {
+        var n = bs[j];
+        if (n === b || n.onFire) continue;
+        if (dist2(n.x + n.w / 2, n.y + n.h / 2, cx, cy) < 7 && Math.random() < 0.22) igniteBuilding(n, true);
+      }
+    }
+  }
+}
+
+/* --------------------------- 7) الأجساد والحطام ------------------------- */
+function updateCorpses(dt) {
+  for (var i = 0; i < C_MAX; i++) {
+    var c = CORP[i];
+    if (!c.on) continue;
+    c.t += dt;
+    if (c.t >= c.life) c.on = false;
+  }
+  if (G.rubble) {
+    for (var j = G.rubble.length - 1; j >= 0; j--) {
+      var r = G.rubble[j];
+      r.t += dt;
+      if (r.t >= r.life) G.rubble.splice(j, 1);
+    }
+  }
+}
+
+function updatePool(dt) {
+  for (var i = 0; i < P_MAX; i++) {
+    var p = POOL[i];
+    if (!p.on) continue;
+    p.t += dt;
+    if (p.t >= p.life) { p.on = false; continue; }
+    var k = p.k;
+    if (k === 0) {                       // لهب
+      p.z += p.vz * dt; p.vz *= 0.96;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    } else if (k === 1) {                // دخان
+      p.z += p.vz * dt; p.vz *= 0.99;
+      p.x += p.vx * dt * 1.6; p.y += p.vy * dt * 1.6;
+    } else if (k === 2 || k === 5) {     // شرار / دم
+      p.z += p.vz * dt; p.vz -= 240 * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      if (p.z < 0) { p.z = 0; p.on = false; }
+    } else if (k === 3) {                // حجر
+      p.z += p.vz * dt; p.vz -= 320 * dt;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+      if (p.z < 0) {
+        p.z = 0;
+        if (p.b > 0) { p.b = 0; p.vz = -p.vz * 0.34; p.vx *= 0.5; p.vy *= 0.5; }
+        else { p.t = p.life; }
+      }
+    } else if (k === 4) {                // تراب
+      p.z += p.vz * dt; p.vz *= 0.94;
+      p.x += p.vx * dt; p.y += p.vy * dt;
+    } else if (k === 6) {                // جمرة
+      p.z += p.vz * dt; p.vz *= 0.985;
+      p.x += Math.sin(p.t * 6 + p.rot) * dt * 0.6;
+      p.y += p.vy * dt;
+    }
+    p.rot += p.vr * dt;
+  }
+}
+
+/* ------------------------------ 8) الرسم ------------------------------- */
+var glowCv = null, flameCv = null, smokeCv = null;
+function makeGlow() {
+  glowCv = document.createElement('canvas');
+  glowCv.width = 128; glowCv.height = 128;
+  var g = glowCv.getContext('2d');
+  var rg = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+  rg.addColorStop(0, 'rgba(255,206,130,0.95)');
+  rg.addColorStop(0.32, 'rgba(255,150,60,0.40)');
+  rg.addColorStop(0.7, 'rgba(255,110,40,0.12)');
+  rg.addColorStop(1, 'rgba(255,90,30,0)');
+  g.fillStyle = rg;
+  g.fillRect(0, 0, 128, 128);
+
+  flameCv = document.createElement('canvas');
+  flameCv.width = 64; flameCv.height = 96;
+  var f = flameCv.getContext('2d');
+  var fg = f.createRadialGradient(32, 62, 2, 32, 58, 40);
+  fg.addColorStop(0, 'rgba(255,250,220,0.95)');
+  fg.addColorStop(0.22, 'rgba(255,226,130,0.9)');
+  fg.addColorStop(0.5, 'rgba(255,150,45,0.62)');
+  fg.addColorStop(0.78, 'rgba(214,66,16,0.24)');
+  fg.addColorStop(1, 'rgba(160,30,10,0)');
+  f.fillStyle = fg;
+  f.beginPath(); f.ellipse(32, 56, 26, 40, 0, 0, 6.283); f.fill();
+
+  smokeCv = document.createElement('canvas');
+  smokeCv.width = 64; smokeCv.height = 64;
+  var s = smokeCv.getContext('2d');
+  var sg = s.createRadialGradient(32, 32, 2, 32, 32, 31);
+  sg.addColorStop(0, 'rgba(86,80,72,0.55)');
+  sg.addColorStop(0.55, 'rgba(74,69,62,0.30)');
+  sg.addColorStop(1, 'rgba(60,56,50,0)');
+  s.fillStyle = sg;
+  s.fillRect(0, 0, 64, 64);
+}
+
+function applyWorldTransform() {
+  var s = zoom * DPR;
+  ctx.setTransform(s, 0, 0, s, -camX * s + shakeX, -camY * s + shakeY);
+}
+
+/* الأرض: أثر الحريق والحطام تحت كل حاجة */
+function fxDrawGround() {
+  if (G.rubble && G.rubble.length) {
+    for (var i = 0; i < G.rubble.length; i++) {
+      var r = G.rubble[i];
+      var cx = isoX(r.x + r.w / 2, r.y + r.h / 2), cy = isoY(r.x + r.w / 2, r.y + r.h / 2);
+      if (!visible(cx, cy, 90)) continue;
+      var a = 1 - r.t / r.life;
+      ctx.globalAlpha = 0.5 * a;
+      ctx.fillStyle = '#221a12';
+      ctx.beginPath(); ctx.ellipse(cx, cy + 4, r.w * 26, r.h * 13, 0, 0, 6.283); ctx.fill();
+      ctx.globalAlpha = 0.9 * a;
+      var seed = r.seed;
+      for (var j = 0; j < 7; j++) {
+        seed = (seed * 1664525 + 1013904223) >>> 0;
+        var ox = ((seed % 100) / 100 - 0.5) * r.w * 1.5;
+        var oy = (((seed >>> 8) % 100) / 100 - 0.5) * r.h * 1.5;
+        var sz = 3 + ((seed >>> 16) % 5);
+        ctx.fillStyle = j % 2 ? '#8d8477' : '#6f675b';
+        ctx.beginPath();
+        ctx.ellipse(cx + ox * 22, cy + oy * 11, sz, sz * 0.7, 0.4, 0, 6.283);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function fxDrawCorpses() {
+  for (var i = 0; i < C_MAX; i++) {
+    var c = CORP[i];
+    if (!c.on) continue;
+    var sx = isoX(c.x, c.y), sy = isoY(c.x, c.y);
+    if (!visible(sx, sy, 60)) continue;
+    var r = c.t / c.life;
+    var a = r < 0.7 ? 1 : 1 - (r - 0.7) / 0.3;
+    ctx.globalAlpha = a;
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(c.dir * (0.9 + r * 0.5));
+    ctx.fillStyle = c.side === 'd' ? '#3f7a44' : '#d9d2c4';
+    rr(ctx, -5, -14, 10, 13, 3); ctx.fill();
+    ctx.fillStyle = '#c9976a';
+    ctx.beginPath(); ctx.arc(0, -17, 3.6, 0, 6.283); ctx.fill();
+    ctx.restore();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function fxDrawParticles() {
+  var i, p, sx, sy, r, a;
+  /* غير مضيء: دخان، حجر، تراب، دم */
+  for (i = 0; i < P_MAX; i++) {
+    p = POOL[i];
+    if (!p.on) continue;
+    var k = p.k;
+    if (k === 2 || k === 0 || k === 6) continue;
+    sx = isoX(p.x, p.y); sy = isoY(p.x, p.y) - p.z;
+    if (!visible(sx, sy, 90)) continue;
+    r = p.t / p.life; a = 1 - r;
+    if (k === 1) {
+      ctx.globalAlpha = 0.42 * a;
+      var ss = p.sz * (1 + r * 2.6);
+      ctx.drawImage(smokeCv, sx - ss, sy - ss, ss * 2, ss * 2);
+    } else if (k === 3) {
+      ctx.globalAlpha = 0.95;
+      ctx.fillStyle = PCOL[3];
+      ctx.save(); ctx.translate(sx, sy); ctx.rotate(p.rot);
+      ctx.fillRect(-p.sz / 2, -p.sz / 2, p.sz, p.sz * 0.8);
+      ctx.restore();
+    } else if (k === 4) {
+      ctx.globalAlpha = 0.26 * a;
+      ctx.fillStyle = PCOL[4];
+      ctx.beginPath(); ctx.arc(sx, sy, p.sz * (1 + r * 1.9), 0, 6.283); ctx.fill();
+    } else {
+      ctx.globalAlpha = 0.85 * a;
+      ctx.fillStyle = PCOL[5];
+      ctx.fillRect(sx - p.sz / 2, sy - p.sz / 2, p.sz, p.sz);
+    }
+    ctx.globalAlpha = 1;
+  }
+  /* مضيء: لهب، شرار، جمر */
+  ctx.globalCompositeOperation = 'lighter';
+  for (i = 0; i < P_MAX; i++) {
+    p = POOL[i];
+    if (!p.on) continue;
+    var kk = p.k;
+    if (kk !== 0 && kk !== 2 && kk !== 6) continue;
+    sx = isoX(p.x, p.y); sy = isoY(p.x, p.y) - p.z;
+    if (!visible(sx, sy, 90)) continue;
+    r = p.t / p.life; a = 1 - r;
+    if (kk === 0) {
+      ctx.globalAlpha = 0.92 * a;
+      var s0 = p.sz * (1 - r * 0.55) * 1.9;
+      ctx.drawImage(flameCv, sx - s0, sy - s0 * 1.55, s0 * 2, s0 * 3);
+    } else if (kk === 2) {
+      ctx.globalAlpha = a;
+      ctx.fillStyle = PCOL[2];
+      ctx.fillRect(sx - p.sz / 2, sy - p.sz / 2, p.sz, p.sz);
+    } else {
+      ctx.globalAlpha = 0.8 * a;
+      ctx.fillStyle = PCOL[6];
+      ctx.beginPath(); ctx.arc(sx, sy, p.sz, 0, 6.283); ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* الليل: طبقة ظلام + مشاعل على الأسوار والأبراج */
+var DAY_LEN = 210;
+function nightF() {
+  var c = (G && G.clock) || 0;
+  var ph = (c % DAY_LEN) / DAY_LEN;
+  var n = (1 - Math.cos(ph * 6.2831853)) / 2;
+  return clamp((n - 0.24) / 0.60, 0, 1);
+}
+function duskF() {
+  var c = (G && G.clock) || 0;
+  var ph = (c % DAY_LEN) / DAY_LEN;
+  var d = Math.abs(Math.cos(ph * 6.2831853));
+  return clamp((d - 0.55) / 0.45, 0, 1) * (1 - nightF() * 0.7);
+}
+
+function fxDrawNight() {
+  var nf = nightF();
+  var df = duskF();
+  if (nf < 0.02 && df < 0.02) return;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (nf > 0.02) {
+    ctx.fillStyle = 'rgba(9,16,44,' + (0.68 * nf).toFixed(3) + ')';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+  }
+  if (df > 0.02) {
+    ctx.fillStyle = 'rgba(190,92,32,' + (0.09 * df).toFixed(3) + ')';
+    ctx.fillRect(0, 0, cv.width, cv.height);
+  }
+  applyWorldTransform();
+  var light = Math.max(nf, df * 0.7);
+  if (light < 0.05) return;
+  ctx.globalCompositeOperation = 'lighter';
+  var n = 0;
+  for (var i = 0; i < G.buildings.length && n < 56; i++) {
+    var b = G.buildings[i];
+    var role = BUILD[b.type].role;
+    if (role !== 'wall' && role !== 'tower' && role !== 'keep') continue;
+    var sx = isoX(b.x + b.w / 2, b.y + b.h / 2), sy = isoY(b.x + b.w / 2, b.y + b.h / 2);
+    if (!visible(sx, sy, 90)) continue;
+    var hgt = BUILD[b.type].hgt;
+    var fl = 0.72 + 0.28 * Math.sin(perfNow * 0.006 + b.id * 2.1) + 0.1 * Math.sin(perfNow * 0.017 + b.id);
+    ctx.globalAlpha = 0.55 * light * fl;
+    var gs = role === 'tower' ? 96 : 74;
+    ctx.drawImage(glowCv, sx - gs / 2, sy - hgt * 0.72 - gs / 2, gs, gs);
+    n++;
+  }
+  /* نور النار نفسها */
+  for (var j = 0; j < G.buildings.length && n < 66; j++) {
+    var f = G.buildings[j];
+    if (!f.onFire) continue;
+    var fx2 = isoX(f.x + f.w / 2, f.y + f.h / 2), fy2 = isoY(f.x + f.w / 2, f.y + f.h / 2);
+    if (!visible(fx2, fy2, 140)) continue;
+    var ff = 0.6 + 0.4 * Math.sin(perfNow * 0.012 + f.id);
+    ctx.globalAlpha = 0.5 * Math.max(light, 0.45) * ff;
+    ctx.drawImage(glowCv, fx2 - 55, fy2 - 60, 110, 110);
+    n++;
+  }
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* شروخ على المباني المتضررة */
+function drawCracks(b, sx, sy) {
+  var ratio = b.hp / b.maxHp;
+  if (ratio > 0.82) return;
+  var hgt = BUILD[b.type].hgt;
+  var seed = (b.id * 22695477 + 1) >>> 0;
+  var n = ratio < 0.4 ? 5 : 3;
+  ctx.strokeStyle = 'rgba(30,22,14,' + (0.55 + (1 - ratio) * 0.35).toFixed(2) + ')';
+  ctx.lineWidth = 1.6;
+  for (var i = 0; i < n; i++) {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    var ax = sx + (((seed % 100) / 100) - 0.5) * b.w * 26;
+    var ay = sy - hgt * (0.25 + (((seed >> 7) % 60) / 100));
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(ax + 5, ay + 9);
+    ctx.lineTo(ax - 2, ay + 17);
+    ctx.stroke();
+  }
+}
+
+/* ---------------------- 9) محركات الحصار (منجنيق) ---------------------- */
+function drawSiegeEngine(u, sx, sy, y, isE) {
+  var big = u.kind === 'treb';
+  var sc = big ? 1.75 : 1.4;
+  var wood = isE ? '#6b4a2a' : '#5b4028';
+  var wood2 = isE ? '#4a3119' : '#3f2b18';
+  // قاعدة
+  ctx.fillStyle = wood2;
+  rr(ctx, sx - 16 * sc, y - 12 * sc, 32 * sc, 12 * sc, 3 * sc); ctx.fill();
+  // عجل
+  ctx.fillStyle = '#2f2113';
+  ctx.beginPath(); ctx.arc(sx - 11 * sc, y - 2, 5 * sc, 0, 6.283); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx + 11 * sc, y - 2, 5 * sc, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#8a6a3f';
+  ctx.beginPath(); ctx.arc(sx - 11 * sc, y - 2, 2 * sc, 0, 6.283); ctx.fill();
+  ctx.beginPath(); ctx.arc(sx + 11 * sc, y - 2, 2 * sc, 0, 6.283); ctx.fill();
+  // قوائم
+  ctx.strokeStyle = wood; ctx.lineWidth = 3 * sc;
+  ctx.beginPath();
+  ctx.moveTo(sx - 9 * sc, y - 12 * sc); ctx.lineTo(sx - 3 * sc, y - 30 * sc);
+  ctx.moveTo(sx + 9 * sc, y - 12 * sc); ctx.lineTo(sx + 3 * sc, y - 30 * sc);
+  ctx.stroke();
+  // الذراع
+  var arm = (u.arm || 0);
+  var ang = -0.9 + arm * -1.1;
+  ctx.save();
+  ctx.translate(sx, y - 26 * sc);
+  ctx.rotate(ang);
+  ctx.strokeStyle = '#8a5f36'; ctx.lineWidth = 4 * sc;
+  ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -22 * sc); ctx.stroke();
+  ctx.fillStyle = '#3a2a17';
+  ctx.beginPath(); ctx.arc(0, -24 * sc, 4.5 * sc, 0, 6.283); ctx.fill();
+  ctx.restore();
+  // ثقل الموازنة للتريبيشيه
+  if (big) {
+    ctx.fillStyle = '#4a4a4a';
+    ctx.fillRect(sx - 5 * sc, y - 20 * sc, 10 * sc, 8 * sc);
+  }
+  // حجر جاهز
+  if (!arm) {
+    ctx.fillStyle = '#8d8477';
+    ctx.beginPath(); ctx.arc(sx, y - 50 * sc, 4 * sc, 0, 6.283); ctx.fill();
+  }
+  if (u.side === 'e') {
+    ctx.fillStyle = '#a8322a';
+    ctx.fillRect(sx - 1.5, y - 40 * sc, 3, 8 * sc);
+  }
+}
+
+/* الحجر الطاير من المنجنيق */
+function drawStone(p) {
+  var k = clamp(p.t / p.dur, 0, 1);
+  var x = lerp(p.sx, p.tx, k), y = lerp(p.sy, p.ty, k);
+  var d = Math.sqrt(dist2(p.sx, p.sy, p.tx, p.ty));
+  var arc = Math.sin(k * Math.PI) * (1.4 + d * 0.22);
+  var sx = isoX(x, y), sy = isoY(x, y) - arc * 12;
+  var sz = 7 + Math.sin(k * Math.PI) * 3.5;
+  for (var t1 = 1; t1 <= 3; t1++) {
+    var kp = Math.max(0, k - t1 * 0.045);
+    var xp = lerp(p.sx, p.tx, kp), yp = lerp(p.sy, p.ty, kp);
+    var ap = Math.sin(kp * Math.PI) * (1.4 + d * 0.22);
+    ctx.globalAlpha = 0.22 - t1 * 0.05;
+    ctx.fillStyle = '#c9bda4';
+    ctx.beginPath(); ctx.arc(isoX(xp, yp), isoY(xp, yp) - ap * 12, sz * (1 - t1 * 0.18), 0, 6.283); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = 'rgba(18,14,8,.20)';
+  ctx.beginPath(); ctx.ellipse(isoX(x, y), isoY(x, y) + 2, sz * 0.9, sz * 0.45, 0, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#8d8477';
+  ctx.beginPath(); ctx.arc(sx, sy, sz, 0, 6.283); ctx.fill();
+  ctx.fillStyle = '#6f675b';
+  ctx.beginPath(); ctx.arc(sx + sz * 0.3, sy - sz * 0.25, sz * 0.55, 0, 6.283); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,190,110,.45)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath(); ctx.moveTo(sx - sz, sy + sz * 0.5); ctx.lineTo(sx - sz * 2.6, sy + sz * 1.1); ctx.stroke();
+}
+
+/* --------------------------- 10) تحديث الإطار --------------------------- */
+function fxUpdate(dt) {
+  updatePool(dt);
+  for (var i = 0; i < G.enemies.length; i++) {
+    var e = G.enemies[i];
+    if (e.arm > 0) e.arm = Math.max(0, e.arm - dt * 1.7);
+  }
+  updateCorpses(dt);
+  updateShake(dt);
+}
+
+/* ------------------------- 11) المقدمة السينمائية ----------------------- */
+var INTRO = { on: false, t: 0, dur: 6.4, base: 1, from: null, to: null, done: false };
+
+function introStart() {
+  var k = G.keep;
+  INTRO.on = true; INTRO.t = 0; INTRO.done = false;
+  INTRO.base = zoom;
+  INTRO.from = { x: isoX(k.x + 5.5, k.y + 7.0), y: isoY(k.x + 5.5, k.y + 7.0) };
+  INTRO.to = { x: isoX(k.x + 1.5, k.y + 1.5), y: isoY(k.x + 1.5, k.y + 1.5) };
+  var el = document.getElementById('cine');
+  if (el) { el.classList.remove('gone'); el.classList.add('on'); }
+  var st = document.getElementById('start');
+  if (st) st.classList.add('hidden');
+  document.body.classList.add('cine-on');
+}
+
+function introEnd() {
+  if (INTRO.done) return;
+  INTRO.done = true;
+  INTRO.on = false;
+  zoom = INTRO.base;
+  clampCam();
+  centerOn(G.keep.x + 1.5, G.keep.y + 1.5);
+  var el = document.getElementById('cine');
+  if (el) { el.classList.add('gone'); el.classList.remove('on'); }
+  var st = document.getElementById('start');
+  if (st && !G.started) st.classList.remove('hidden');
+  document.body.classList.remove('cine-on');
+}
+
+function introUpdate(dt) {
+  INTRO.t += dt;
+  var p = clamp(INTRO.t / INTRO.dur, 0, 1);
+  var e = p * p * (3 - 2 * p);
+  zoom = lerp(INTRO.base * 0.80, INTRO.base, clamp(e * 1.4, 0, 1));
+  camX = lerp(INTRO.from.x, INTRO.to.x, e) - VW / zoom / 2;
+  camY = lerp(INTRO.from.y, INTRO.to.y, e) - VH / zoom / 2;
+  clampCam();
+  if (p >= 1) introEnd();
+}
+
+/* ---------------------------- 12) ربط الواجهة --------------------------- */
+function syncSoundBtn() {
+  var btn = document.getElementById('btn-sound');
+  if (!btn) return;
+  var ico = btn.querySelector('i.ico');
+  if (ico) {
+    ico.setAttribute('data-ico', SND.isMuted() ? 'mute' : 'sound');
+    ico.innerHTML = '';
+    var c = makeIcon(SND.isMuted() ? 'mute' : 'sound', 15);
+    ico.appendChild(c);
+  }
+  btn.classList.toggle('off', SND.isMuted());
+}
+
+function bindFxUI() {
+  makeGlow();
+  var btn = document.getElementById('btn-sound');
+  if (btn) btn.addEventListener('click', function () {
+    SND.unlock();
+    SND.toggle();
+    syncSoundBtn();
+    toast(SND.isMuted() ? 'الصوت مقفول' : 'الصوت شغال');
+  });
+  var cine = document.getElementById('cine');
+  if (cine) {
+    cine.addEventListener('pointerdown', function (e) { e.preventDefault(); introEnd(); });
+  }
+  cv.addEventListener('pointerdown', function () {
+    SND.unlock();
+    if (INTRO.on) introEnd();
+  }, true);
+  document.addEventListener('pointerdown', function () { SND.unlock(); }, true);
+  document.addEventListener('touchstart', function () { SND.unlock(); }, { capture: true, passive: true });
+  var bs = document.getElementById('btn-start');
+  if (bs) bs.addEventListener('click', function () { SND.unlock(); });
+  var bc = document.getElementById('btn-continue');
+  if (bc) bc.addEventListener('click', function () { SND.unlock(); });
+}
+
+/* ---------------------------- 13) أدوات الاختبار ------------------------ */
+SG.fx = function () {
+  var n = 0, flames = 0;
+  for (var i = 0; i < P_MAX; i++) if (POOL[i].on) { n++; if (POOL[i].k === 0) flames++; }
+  var fires = 0;
+  for (var j = 0; j < G.buildings.length; j++) if (G.buildings[j].onFire) fires++;
+  return {
+    parts: n, flames: flames, fires: fires, rubble: (G.rubble || []).length,
+    shake: +shakeAmp.toFixed(2), night: +nightF().toFixed(2), dusk: +duskF().toFixed(2),
+    clock: +((G.clock || 0)).toFixed(1), corpses: CORP.filter(function (c) { return c.on; }).length,
+    audio: SND.state(), intro: INTRO.on
+  };
+};
+SG.setClock = function (v) { G.clock = v; };
+SG.siege = function (n) {
+  var k = G.keep, out = [];
+  for (var i = 0; i < (n || 1); i++) {
+    var a = (i / (n || 1)) * 6.283;
+    var x = clamp(k.x + 1.5 + Math.cos(a) * 9, 1, MAP - 2);
+    var y = clamp(k.y + 1.5 + Math.sin(a) * 9, 1, MAP - 2);
+    out.push(spawnEnemy(i % 3 === 2 ? 'treb' : 'catapult', x, y, 1));
+  }
+  return out.length;
+};
+SG.ignite = function (i) {
+  var b = G.buildings[i || 0];
+  if (b) igniteBuilding(b, false);
+  return !!b;
+};
+SG.smash = function (kindWanted) {
+  var cxw = camX + VW / zoom / 2, cyw = camY + VH / zoom / 2;
+  var c2 = pickTile(cxw, cyw);
+  var best = null, bd = 1e9;
+  for (var i = 0; i < G.buildings.length; i++) {
+    var b = G.buildings[i];
+    if (kindWanted && b.type !== kindWanted) continue;
+    if (b === G.keep) continue;
+    var d = dist2(b.x + b.w / 2, b.y + b.h / 2, c2.x, c2.y);
+    if (d < bd) { bd = d; best = b; }
+  }
+  if (!best) return null;
+  var info = { x: best.x, y: best.y, type: best.type };
+  killBuilding(best);
+  return info;
+};
+SG.boom = function () { shake(12); SND.crumble(); fxDebris(G.keep.x + 1.5, G.keep.y + 1.5, 18); fxDust(G.keep.x + 1.5, G.keep.y + 1.5, 14, 9); };
+SG.introSkip = function () { introEnd(); return true; };
+SG.introOn = function () { return INTRO.on; };
+
+/* ------------------------------ 14) الإقلاع ----------------------------- */
+function bootFx() {
+  makeGlow();
+  bindFxUI();
+  syncSoundBtn();
+  introStart();
+  setTimeout(function () {
+    if (!INTRO.done && !G.started) { introEnd(); }
+  }, 8200);
+}
+
+function boot() {
+  init();
+  bootFx();
+}
 
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', boot);
 } else {
-  init();
+  boot();
 }
 
 })();

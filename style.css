@@ -417,3 +417,60 @@ button.big.hidden { display: none; }
   .bcard { flex-basis: 78px; width: 78px; }
   .bcard canvas { height: 38px; }
 }
+
+/* ---------- الصوت ---------- */
+#btn-sound {
+  width: 24px; height: 24px; padding: 0; margin: 0;
+  border: 0; background: transparent;
+  display: grid; place-items: center;
+  cursor: pointer; flex: 0 0 24px;
+}
+#btn-sound i.ico { width: 17px; height: 17px; display: block; }
+#btn-sound.off { opacity: .45; }
+
+/* ---------- مقدمة سينمائية ---------- */
+.cine {
+  position: fixed; inset: 0; z-index: 70;
+  display: grid; place-items: end center;
+  padding-bottom: 19vh;
+  pointer-events: auto;
+  background:
+    radial-gradient(120% 92% at 50% 46%, rgba(6,8,14,0) 42%, rgba(6,8,14,.42) 74%, rgba(4,6,10,.85) 100%);
+  animation: cineOut 1.2s ease 6.3s forwards;
+}
+.cine.gone { display: none; }
+.cine-box {
+  text-align: center;
+  padding: 22px 46px 26px;
+  background: radial-gradient(62% 92% at 50% 52%, rgba(8,6,3,.62), rgba(8,6,3,.30) 62%, rgba(8,6,3,0) 82%);
+  animation: cineIn 1.6s cubic-bezier(.2,.8,.2,1) both;
+}
+body.cine-on #hud { opacity: 0; transition: opacity .6s ease; }
+body:not(.cine-on) #hud { opacity: 1; transition: opacity .8s ease; }
+.cine-kicker {
+  font-size: 11.5px; letter-spacing: .16em; color: #b9a37a;
+  margin-bottom: 14px; opacity: 0; animation: cineFade 1.4s ease .35s forwards;
+}
+.cine-box h1 {
+  font-size: 42px; margin: 0; color: #f6d489; letter-spacing: .05em;
+  text-shadow: 0 6px 26px rgba(0,0,0,.85), 0 0 46px rgba(227,178,74,.4);
+}
+.cine-rule {
+  width: 0; height: 2px; margin: 14px auto;
+  background: linear-gradient(90deg, transparent, #e3b24a, transparent);
+  animation: cineRule 1.5s ease .7s forwards;
+}
+.cine-box p {
+  font-size: 19px; margin: 0; color: #e8d3a9;
+  letter-spacing: .34em; opacity: 0;
+  animation: cineFade 1.6s ease 1s forwards;
+}
+@keyframes cineIn { from { opacity: 0; transform: translateY(16px) scale(.95); } to { opacity: 1; transform: none; } }
+@keyframes cineFade { to { opacity: .95; } }
+@keyframes cineRule { to { width: 190px; } }
+@keyframes cineOut { to { opacity: 0; visibility: hidden; } }
+
+@media (max-height: 700px) {
+  .cine-box h1 { font-size: 32px; }
+  .cine-box p { font-size: 16px; }
+}
